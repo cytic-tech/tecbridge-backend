@@ -19,6 +19,14 @@ from django.core.exceptions import ImproperlyConfigured
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
+def _environment_list(name, default=()):
+    return [
+        value.strip()
+        for value in os.environ.get(name, '').split(',')
+        if value.strip()
+    ] or list(default)
+
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
@@ -29,11 +37,51 @@ if not SECRET_KEY:
     raise ImproperlyConfigured('DJANGO_SECRET_KEY must be set.')
 
 ALLOWED_HOSTS = os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1,testserver').split(',')
+for vercel_host in (
+    os.environ.get('VERCEL_URL'),
+    os.environ.get('VERCEL_PROJECT_PRODUCTION_URL'),
+):
+    if vercel_host:
+        ALLOWED_HOSTS.append(vercel_host.removeprefix('https://').removeprefix('http://').strip('/'))
+ALLOWED_HOSTS = list(dict.fromkeys(host.strip() for host in ALLOWED_HOSTS if host.strip()))
+
+LOCAL_FRONTEND_ORIGINS = (
+    'http://localhost:3001',
+    'http://localhost:3002',
+    'http://localhost:3003',
+)
+DEPLOYED_FRONTEND_ORIGINS = (
+    'https://techbridge-student.vercel.app',
+    'https://techbridge-tutor-sandy.vercel.app',
+    'https://techbridge-admin.vercel.app',
+)
+DEFAULT_FRONTEND_ORIGINS = DEPLOYED_FRONTEND_ORIGINS + (
+    LOCAL_FRONTEND_ORIGINS if DEBUG else ()
+)
+CORS_ALLOWED_ORIGINS = [
+    origin.rstrip('/')
+    for origin in _environment_list(
+        'CORS_ALLOWED_ORIGINS',
+        DEFAULT_FRONTEND_ORIGINS,
+    )
+]
+CSRF_TRUSTED_ORIGINS = [
+    origin.rstrip('/')
+    for origin in _environment_list(
+        'CSRF_TRUSTED_ORIGINS',
+        DEFAULT_FRONTEND_ORIGINS,
+    )
+]
+
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 
 # Application definition
 
 INSTALLED_APPS = [
+    'corsheaders',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -45,6 +93,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -118,7 +167,8 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 
 # Email

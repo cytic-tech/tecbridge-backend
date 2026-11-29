@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import Client as DjangoClient, TestCase
+from django.test import Client as DjangoClient, TestCase, override_settings
 
 from .supabase_client import get_supabase_client
 from .views import ApiProblem, _validate_course_fields
@@ -168,6 +168,22 @@ class LmsApiTests(TestCase):
         self.assertEqual(response['Content-Type'], 'text/html; charset=utf-8')
         self.assertIn(b'Techbridge LMS API', response.content)
         self.assertIn(b'lms_api/api_docs.css', response.content)
+
+    @override_settings(CORS_ALLOWED_ORIGINS=['https://student.example'])
+    def test_api_allows_configured_cross_origin_preflight(self):
+        response = self.client.options(
+            '/api/health/',
+            HTTP_ORIGIN='https://student.example',
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD='GET',
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS='authorization,content-type',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response['Access-Control-Allow-Origin'],
+            'https://student.example',
+        )
+        self.assertIn('authorization', response['Access-Control-Allow-Headers'])
 
     def test_profile_requires_bearer_token(self):
         response = self.client.get('/api/me/')

@@ -127,7 +127,7 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 - `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. There is no other profile update, user search, user administration, or role-change API. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`. Admin role assignment remains a trusted-admin operation.
 - There is no Django signup, login, logout, confirmation, or password-reset endpoint. Use Supabase Auth directly.
 - `POST /uploads/profile-image/` stores the caller's image in `Profile_Images` and updates their own avatar. Course staff upload lesson/note files to `Resources`; private resource URLs are issued only to enrolled students and course staff.
-- This Django project does not configure CORS middleware. A browser app hosted on a different origin needs a same-origin/dev proxy or an explicit backend CORS allowlist before browser requests to Django will work. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
+- Browser requests from other origins are restricted to `CORS_ALLOWED_ORIGINS`, a comma-separated list of exact frontend origins including the scheme and no trailing slash. Configure the deployed Student, Tutor, and Admin origins in the hosting environment. Django Admin cookie requests may also require `CSRF_TRUSTED_ORIGINS`. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
 
 | Caller | Available access |
 | --- | --- |

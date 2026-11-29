@@ -153,7 +153,7 @@ const signedOut = await supabase.auth.signOut();
 if (signedOut.error) throw signedOut.error;</code></pre>
         </div>
         <p class="note"><strong>Login troubleshooting:</strong> A Supabase password-grant <code>400 Invalid login credentials</code> is not a Django API error. Confirm the email has signed up in this same Supabase project, has completed email confirmation, and the password is correct. Keep Supabase URL/anon key in public frontend configuration; never use the service-role key.</p>
-        <p class="note"><strong>Browser requests:</strong> This Django project does not configure CORS. A frontend on a different origin needs a same-origin/dev proxy or an explicit backend CORS allowlist. Supabase Auth requests go directly to Supabase and are separate from Django CORS.</p>
+        <p class="note"><strong>Browser requests:</strong> CORS is restricted to the comma-separated origins in <code>CORS_ALLOWED_ORIGINS</code>. Add each deployed frontend origin, including its scheme and without a trailing slash. Django Admin cookie requests may also require <code>CSRF_TRUSTED_ORIGINS</code>. Supabase Auth requests go directly to Supabase and are separate from Django CORS.</p>
       </section>
 
       <section class="section" id="health">
