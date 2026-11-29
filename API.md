@@ -1,0 +1,569 @@
+# Techbridge LMS API
+
+Detailed reference for the Django API backed by Supabase. The visually styled version is served at `/api/docs/` by `lms_api/templates/lms_api/api_docs.html` and `lms_api/static/lms_api/api_docs.css`. The API covers course content, progress, quizzes, assignments, community features, certificates, XP, and student/tutor analytics.
+
+## 1. Start locally
+
+1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, and `20261127072000_course_instructor_bio.sql` adds the public instructor bio field.
+2. Double-click `run_api.bat`, or run it from Command Prompt. On first run it creates `.env` from `.env.example`. Check that `.env` has the correct `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
+3. The batch file checks the Django setup and starts the server at `http://127.0.0.1:8000`. It sets `DJANGO_DEBUG=true` for local development and creates a temporary Django secret if the example placeholder is unchanged.
+4. Open another terminal or an API client to send requests. Press Ctrl+C in the server window to stop it.
+
+The batch file uses the existing `.venv\Scripts\python.exe`. If it is missing, open Command Prompt in the project directory and run:
+
+```bat
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Use Python 3.12 or newer. `.env` is ignored by Git; do not commit it. The API only needs Supabase's anon/publishable key, never the service-role key.
+
+## 2. Base URL and formats
+
+| Environment | Base URL |
+| --- | --- |
+| Local development | `http://127.0.0.1:8000/api` |
+
+- Requests and responses use JSON unless noted; file upload routes use `multipart/form-data`.
+- Include the trailing slash shown in each route.
+- Authenticated requests use `Authorization: Bearer <Supabase access token>`.
+- Django API routes authenticate state-changing requests with that bearer token and are exempt from cookie-based CSRF checks; Django admin remains CSRF-protected.
+- UUID path and body values must be valid UUIDs.
+- Timestamps are ISO-8601 strings from PostgreSQL.
+- UUID and timestamp values returned by PostgREST are JSON strings.
+
+## 3. Authentication and roles
+
+The client signs in or signs up with Supabase Auth and sends its access token to this API. This API validates the token with Supabase Auth and sends the same caller token to PostgREST, so database Row Level Security remains active.
+
+The Auth trigger migration creates a `public.users` profile after Supabase Auth creates an account. New profiles receive the `Student` role by default. If signup user metadata sets `role` to `Tutor` (case-insensitive), the profile receives the `Tutor` role; the Tutor app sends this metadata. Other role values, including `Admin`, default to `Student`. The trigger only runs for new Auth users, so applying it does not change existing profiles. It also reads optional `first_name` and `second_name` from user metadata. Profiles do not contain a password hash; Supabase Auth owns passwords.
+
+The Admin portal is login-only. Admin accounts cannot self-register; assign Admin access through a trusted administrative process.
+
+### Sign-up and email confirmation
+
+Account creation, sign-in, and confirmation emails are handled by Supabase Auth, not this Django API. A student must sign up through Supabase Auth before password login can succeed; inserting a row into `public.users` alone does not create an Auth account. When email confirmation is enabled, the user must follow the confirmation link before signing in.
+
+For reliable confirmation:
+
+- In Supabase Auth URL settings, set the site URL to the frontend origin and allow the exact confirmation callback URL used by the app.
+- For production delivery, configure a verified sender and SMTP provider, and check the signup confirmation email template and spam folder.
+- In the frontend, show a clear “check your email” state after signup, and offer Supabase Auth’s signup-confirmation resend flow if needed. Display resend errors instead of claiming an email was sent when the request failed.
+- Keep email confirmation enabled in production. New signups receive the `Student` role by default; Tutor signups request `role: "Tutor"`. `Admin` access remains assigned through a trusted administrative process.
+
+#### Frontend Auth flow (Supabase JS)
+
+The Supabase URL and anon/publishable key belong in the frontend's public configuration; never put the service-role key in the browser. The following uses the official Supabase JS client:
+
+```ts
+const redirectTo = `${window.location.origin}/auth/callback`;
+
+const { data, error } = await supabase.auth.signUp({
+  email,
+  password,
+  options: {
+    data: { first_name, second_name },
+    emailRedirectTo: redirectTo,
+  },
+});
+if (error) throw error;
+if (!data.session) {
+  // Email confirmation is enabled: show “check your email”.
+}
+```
+
+After the user follows the confirmation link and returns to the allowed callback URL, sign in with:
+
+```ts
+const { data, error } = await supabase.auth.signInWithPassword({
+  email,
+  password,
+});
+if (error) throw error;
+const accessToken = data.session.access_token;
+```
+
+Offer confirmation resend and password recovery through Supabase Auth, not Django:
+
+```ts
+await supabase.auth.resend({
+  type: 'signup',
+  email,
+  options: { emailRedirectTo: redirectTo },
+});
+
+await supabase.auth.resetPasswordForEmail(email, {
+  redirectTo: `${window.location.origin}/auth/reset-password`,
+});
+```
+
+After the recovery link returns to the app, update the password and sign out with:
+
+```ts
+const { error } = await supabase.auth.updateUser({ password: newPassword });
+if (error) throw error;
+
+const { error: signOutError } = await supabase.auth.signOut();
+if (signOutError) throw signOutError;
+```
+
+Use the SDK's returned `error` for UI feedback. With confirmation enabled, signup may return a user with `session: null`; don't treat that as a completed login. A password-login `400` such as “Invalid login credentials” is a Supabase Auth error, not an API response: first confirm the account exists in the same Supabase project, the confirmation link was completed, and the email/password are correct. Supabase owns refresh-token/session persistence; use its current session token for API calls.
+
+```ts
+const { data: { session } } = await supabase.auth.getSession();
+if (!session) throw new Error('Sign-in is required');
+
+const response = await fetch(`${API_BASE_URL}/me/`, {
+  headers: { Authorization: `Bearer ${session.access_token}` },
+});
+const body = await response.json();
+if (!response.ok) throw new Error(body.error ?? 'API request failed');
+```
+
+`API_BASE_URL` includes `/api`, for example `http://127.0.0.1:8000/api`. The bearer token is the Supabase **access token**, not the anon key or refresh token. Supabase Auth errors have Supabase's response shape; Django API errors use `{"error":"..."}`.
+
+#### API scope and browser integration limits
+
+- `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. There is no other profile update, user search, user administration, or role-change API. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`. Admin role assignment remains a trusted-admin operation.
+- There is no Django signup, login, logout, confirmation, or password-reset endpoint. Use Supabase Auth directly.
+- `POST /uploads/profile-image/` stores the caller's image in `Profile_Images` and updates their own avatar. Course staff upload lesson/note files to `Resources`; private resource URLs are issued only to enrolled students and course staff.
+- This Django project does not configure CORS middleware. A browser app hosted on a different origin needs a same-origin/dev proxy or an explicit backend CORS allowlist before browser requests to Django will work. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
+
+| Caller | Available access |
+| --- | --- |
+| Anonymous | Health check; published course and learning-content browsing; course forums and discussions |
+| Student | Own profile, enrollment, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses |
+| Tutor | Manage their own course content, assessments, submissions, forums, and certificates; view analytics for their courses |
+| Admin | Manage all courses and categories; course content, assessments, submissions, forums, and certificates; view tutor analytics |
+
+Users can self-register for the Tutor role by submitting `role: "Tutor"` in Supabase Auth signup metadata; the Tutor app does this by default. User metadata cannot grant Admin access. Admin role assignment remains a trusted administrative process, and there is no API endpoint for changing an existing role. All workflow requests use the caller's access token, and Supabase RLS remains active. Quiz answer keys are never selectable by client roles; quiz grading and completion XP run through restricted database functions.
+
+## 4. Endpoints
+
+### `GET /` and `GET /api/`
+
+Returns an API index with the documentation URL and available routes. The root path is a convenience for opening the server in a browser.
+
+**Authentication:** none.
+
+**Success `200`:** includes `service`, `status`, `documentation`, and an `endpoints` array.
+
+### `GET /api/docs/`
+
+Returns the styled HTML API reference.
+
+**Authentication:** none.
+
+### `GET /health/`
+
+Returns process health. This endpoint does not test the Supabase connection.
+
+**Authentication:** none.
+
+**Success `200`:**
+
+```json
+{
+  "status": "ok"
+}
+```
+
+### `GET /courses/`
+
+Lists up to 50 published courses, newest first. Draft and cancelled courses are not included.
+
+**Authentication:** none.
+
+**Success `200`:**
+
+```json
+{
+  "results": [
+    {
+      "id": "5b44c52f-8ca0-41bd-a13a-1198041d5099",
+      "title": "Introduction to Python",
+      "slug": "introduction-to-python",
+      "summary": "Learn the fundamentals.",
+      "description": "A beginner course.",
+      "level": "Fundamental",
+      "instructor_id": "bdc2048e-0890-4b79-9bf7-26d479f17450",
+      "status": "Published",
+      "category_id": null,
+      "price": 0,
+      "currency": null,
+      "outcomes": ["Understand the fundamentals."],
+      "requirements": ["Basic computer skills."],
+      "thumbnail_url": null,
+      "created_at": "2026-11-25T10:00:00+00:00",
+      "updated_at": "2026-11-25T10:00:00+00:00"
+    }
+  ]
+}
+```
+
+An empty catalog returns `"results": []`.
+
+### `POST /courses/`
+
+Creates a course. The authenticated profile must have the `Tutor` or `Admin` role. A tutor is assigned as the instructor automatically. Admins may optionally set `instructor_id`.
+
+**Authentication:** tutor or admin.
+
+**Required request fields:** `title`, `slug`, `summary`, `description`, `level`.
+
+| Field | Type | Details |
+| --- | --- | --- |
+| `title` | string | Required; non-empty |
+| `slug` | string | Required; unique |
+| `summary` | string | Required; non-empty |
+| `description` | string | Required; non-empty |
+| `level` | string | `Fundamental`, `Intermediate`, or `Advanced` |
+| `status` | string | Optional; `Draft`, `Published`, or `Cancelled`; defaults to `Draft` |
+| `category_id` | UUID or `null` | Optional; must reference an existing category |
+| `price` | integer | Optional; non-negative; defaults to `0` |
+| `currency` | string or `null` | Optional |
+| `outcomes` | array of strings | Optional learning outcomes; defaults to `[]` |
+| `requirements` | array of strings | Optional course requirements; defaults to `[]` |
+| `thumbnail_url` | string or `null` | Optional public image URL; maximum 2048 characters. Tutors can upload one after creating the course. |
+| `instructor_id` | UUID | Admin only; defaults to the admin's profile ID |
+
+**Example request:**
+
+```json
+{
+  "title": "Introduction to Python",
+  "slug": "introduction-to-python",
+  "summary": "Learn the fundamentals.",
+  "description": "A beginner course covering core Python concepts.",
+  "level": "Fundamental",
+  "status": "Draft",
+  "price": 0,
+  "currency": "USD",
+  "outcomes": ["Understand the fundamentals."],
+  "requirements": ["Basic computer skills."]
+}
+```
+
+**Success `201`:** `{"course": { ...course fields... }}`.
+Each item in `outcomes` and `requirements` must be a string. These fields are
+also accepted by `PATCH /courses/{course_id}/`.
+
+### `GET /courses/{course_id}/`
+
+Returns one published course. An authenticated tutor can also read their own unpublished course; admins can read unpublished courses. Other callers receive `404` for unpublished or inaccessible courses.
+
+**Authentication:** optional.
+
+**Success `200`:** `{"course": { ...course fields... }}`.
+
+### `GET /courses/{course_id}/instructor/`
+
+Returns the instructor for a published course. The public response includes only `id`, `first_name`, `second_name`, `avatar`, `country`, `socials`, and `bio`; email and phone are never returned. Returns `404` when the course is not published or has no instructor.
+
+**Authentication:** none.
+
+**Success `200`:** `{"instructor": {"id": "...", "first_name": "...", "second_name": "...", "avatar": "...", "country": "...", "socials": {}, "bio": "..."}}`.
+
+### `PATCH /courses/{course_id}/`
+
+Updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`.
+
+**Authentication:** tutor or admin.
+
+**Request:** a JSON object containing at least one editable field, for example:
+
+```json
+{
+  "status": "Published",
+  "summary": "Updated course summary."
+}
+```
+
+**Success `200`:** `{"course": { ...updated course fields... }}`.
+
+### `POST /courses/{course_id}/thumbnail/`
+
+Uploads a JPG/JPEG, PNG, or WebP thumbnail (maximum 5 MB) for an existing course. The course's assigned tutor or an Admin may upload it. The image is stored in the public `Course_Thumbnails` bucket, and the course's `thumbnail_url` is updated.
+
+**Authentication:** tutor assigned to the course or Admin.
+
+**Request:** `multipart/form-data` with a `file` field.
+
+**Success `200`:** `{"course": { ...updated course fields... }}`.
+
+### `GET /me/`
+
+Returns the caller's own profile. The response includes `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, and `bio`. It does not expose a password hash or date of birth.
+
+**Authentication:** any authenticated profile.
+
+**Success `200`:**
+
+```json
+{
+  "profile": {
+    "id": "bdc2048e-0890-4b79-9bf7-26d479f17450",
+    "first_name": "Amina",
+    "second_name": "Example",
+    "email": "amina@example.test",
+    "phone": null,
+    "country": null,
+    "socials": {},
+    "role": "Student",
+    "avatar": null,
+    "bio": ""
+  }
+}
+```
+
+### `GET /enrollments/`
+
+Lists enrollments newest first. Students see their own enrollments; tutors see
+enrollments for courses assigned to them; admins can see all enrollments.
+
+**Authentication:** student, tutor, or admin.
+
+**Success `200`:** `{"results": [ ...enrollment records... ]}`.
+
+### `POST /enrollments/`
+
+Enrolls the authenticated student in a published course. The user ID is taken from the verified profile, not from the request body. Repeated enrollment is rejected.
+
+**Authentication:** student.
+
+**Request:**
+
+```json
+{
+  "course_id": "5b44c52f-8ca0-41bd-a13a-1198041d5099"
+}
+```
+
+No other request fields are accepted.
+
+**Success `201`:** `{"enrollment": { ...enrollment record... }}`.
+
+## 5. Error responses
+
+API errors use `{"error": "message"}`. Django's `Allow` response header identifies supported methods for `405`.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Invalid JSON, unsupported fields, invalid UUID, or field validation failure |
+| `401` | Missing, invalid, or expired bearer token |
+| `403` | Profile missing or role is not permitted |
+| `404` | Course does not exist, is unpublished for this caller, or is inaccessible |
+| `405` | HTTP method is not supported on the route |
+| `409` | Duplicate enrollment or another unique-value conflict |
+| `413` | Uploaded file exceeds the configured size limit |
+| `415` | Uploaded file type is not supported |
+| `502` | Supabase/PostgREST request failed |
+| `503` | Supabase URL or anon key is not configured |
+
+## 6. PowerShell smoke tests
+
+With `run_api.bat` running, test the server and public Supabase query:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/health/
+Invoke-RestMethod http://127.0.0.1:8000/api/courses/
+```
+
+### Obtain an access token
+
+Create a test account through your app or Supabase Auth. For direct sign-up from PowerShell, fill in your project URL and anon/publishable key (not the service-role key):
+
+```powershell
+$supabaseUrl = "https://your-project-ref.supabase.co"
+$anonKey = "your-anon-or-publishable-key"
+$signupBody = @{
+  email = "student@example.test"
+  password = "Use-a-strong-test-password"
+  data = @{ first_name = "Test"; second_name = "Student" }
+} | ConvertTo-Json -Depth 4
+
+$signup = Invoke-RestMethod -Method Post `
+  -Uri "$supabaseUrl/auth/v1/signup" `
+  -Headers @{ apikey = $anonKey } `
+  -ContentType "application/json" `
+  -Body $signupBody
+```
+
+If Supabase requires email confirmation, confirm the account first. Then sign in to receive an access token:
+
+```powershell
+$loginBody = @{
+  email = "student@example.test"
+  password = "Use-a-strong-test-password"
+} | ConvertTo-Json
+
+$session = Invoke-RestMethod -Method Post `
+  -Uri "$supabaseUrl/auth/v1/token?grant_type=password" `
+  -Headers @{ apikey = $anonKey } `
+  -ContentType "application/json" `
+  -Body $loginBody
+$token = $session.access_token
+```
+
+New accounts receive the `Student` role by default via the migration's Auth trigger. Sign up through the Tutor app to create an account with the `Tutor` role. Admin roles must still be assigned through a trusted process.
+
+### Call authenticated endpoints
+
+Use the access token obtained above:
+
+```powershell
+$headers = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod http://127.0.0.1:8000/api/me/ -Headers $headers
+Invoke-RestMethod http://127.0.0.1:8000/api/enrollments/ -Headers $headers
+```
+
+For enrollment, use the same headers and send a course ID:
+
+```powershell
+$body = @{ course_id = "PUBLISHED_COURSE_UUID" } | ConvertTo-Json
+Invoke-RestMethod -Method Post `
+  -Uri http://127.0.0.1:8000/api/enrollments/ `
+  -Headers $headers `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+For tutor course authoring, sign in with a profile assigned the `Tutor` role, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before students can enroll in it.
+
+## 7. Learning content and assessments
+
+The routes below use bearer authentication unless marked public. Tutors can mutate content only for courses where their profile is the instructor; admins can manage all courses. Students must be enrolled to access course learning content.
+
+| Route | Methods | Access and behavior |
+| --- | --- | --- |
+| `/categories/` | GET, POST | Public category list; Admin creates categories. |
+| `/categories/{category_id}/` | PATCH, DELETE | Admin only. |
+| `/courses/{course_id}/modules/` | GET, POST | Read for public published courses or enrolled students; course staff create modules. |
+| `/courses/{course_id}/instructor/` | GET | Public instructor display information for a published course; excludes email and phone. |
+| `/courses/{course_id}/thumbnail/` | POST | Assigned tutor or Admin uploads a public course thumbnail. |
+| `/modules/{module_id}/` | GET, PATCH, DELETE | Read by course participants; course staff manage. |
+| `/modules/{module_id}/resources/` | POST | Course staff upload files to the private `Resources` bucket. |
+| `/modules/{module_id}/resources/signed-url/` | POST | Enrolled students and course staff receive a temporary URL for a resource path in that module. |
+| `/modules/{module_id}/lessons/` | GET, POST | Ordered lesson list; course staff create lessons. |
+| `/lessons/{lesson_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
+| `/lessons/{lesson_id}/complete/` | POST | Student marks their enrolled-course lesson complete. Repeated calls are idempotent. |
+| `/lesson-progress/` | GET | Student's own lesson progress. |
+| `/lessons/{lesson_id}/quizzes/` | GET, POST | Course participants read; course staff create. |
+| `/quizzes/{quiz_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
+| `/quizzes/{quiz_id}/questions/` | GET, POST | Students receive choices without answer keys; course staff author questions. |
+| `/questions/{question_id}/` | PATCH, DELETE | Course staff only. |
+| `/questions/{question_id}/options/` | PUT | Course staff set answer choices and the correct answer. |
+| `/quizzes/{quiz_id}/attempts/` | GET, POST | Students submit answers and view their own attempts; course staff view course attempts. |
+
+Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text`, `Pdf`, or `PPT`), with optional `notes`, `content_url`, and non-negative `xp_value`. Quiz questions require `question` and positive `question_no`. Set options with `{"answers":["A","B"],"correct_answer":"A"}`. Students submit `{"answers":{"QUESTION_UUID":"A"}}`. The server grades attempts and marks a score of at least **50%** as passed; clients cannot choose the pass mark or access correct answers. A passed quiz awards its configured XP once per student and quiz. Lesson XP is granted once on first completion.
+
+## 8. Assignments, community, and certificates
+
+| Route | Methods | Access and behavior |
+| --- | --- | --- |
+| `/modules/{module_id}/assignments/` | GET, POST | Course participants read; course staff create assignments. |
+| `/assignments/{assignment_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
+| `/assignments/{assignment_id}/submissions/` | GET, POST | Students submit/view their own uploads; staff view all submissions. |
+| `/assignment-submissions/{submission_id}/` | PATCH | Course staff set score and XP; scores cannot exceed `total_score`. |
+| `/courses/{course_id}/forum/` | GET, POST | Participants read; course staff create the course forum. |
+| `/forums/{forum_id}/discussions/` | GET, POST | Enrolled students and course staff participate. |
+| `/discussions/{discussion_id}/` | GET, PATCH, DELETE | Discussion author or course staff can edit/delete. |
+| `/discussions/{discussion_id}/posts/` | GET, POST | Enrolled students and course staff can read and post replies. |
+| `/posts/{post_id}/` | PATCH, DELETE | Post author or course staff can edit/delete. |
+| `/lessons/{lesson_id}/comments/` | GET, POST | Course participants read; enrolled students comment. |
+| `/comments/{comment_id}/` | PATCH, DELETE | Comment author or course staff can edit/delete. |
+| `/certificates/` | GET, POST | Students list their own; staff list and manually issue certificates. |
+| `/xp/` | GET | Student's own XP events and total points. |
+| `/uploads/profile-image/` | POST | Authenticated users upload their own public profile image. |
+
+Assignment submissions store a `upload_url` for an existing file. Profile and course-resource upload routes accept file bytes directly; course resources are private and accessed through short-lived signed URLs. Staff grading accepts `score` and optional `xp_value`; XP changes are recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
+
+Store the resource upload response's `path` in a lesson's `content_url` or notes JSON. Do not persist the temporary `signed_url`; request a fresh URL from `/modules/{module_id}/resources/signed-url/` when the file is displayed.
+
+### Request fields and response contracts
+
+JSON API request bodies are objects. Unknown fields are rejected with `400`; use the exact field names below. File upload routes use `multipart/form-data` with a `file` field. Resource creates return `201`; the lesson-completion action returns `200`. Reads, updates, and successful deletes return `200` (delete body: `{"deleted":true}`). List operations return `{"results":[...]}`; create/read/update operations return the named object shown below.
+
+| Route and method | Request body | Successful response |
+| --- | --- | --- |
+| `GET /categories/` | None; public, up to 100 sorted by name | `results[]`: `id`, `name`, `slug`, `description`, `created_at`, `updated_at` |
+| `POST /categories/` (Admin) | `name`, `slug` required; `description` optional | `category` with the category fields above |
+| `PATCH /categories/{id}/` (Admin) | One or more of `name`, `slug`, `description` | `category`; `DELETE` returns `deleted` |
+| `POST /uploads/profile-image/` | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | `avatar` public URL and `path`; updates the caller's profile |
+| `GET /courses/{id}/modules/` | None | `results[]`: `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at` |
+| `GET /courses/{id}/instructor/` | None; published course only | `instructor`: `id`, `first_name`, `second_name`, `avatar`, `country`, `socials` |
+| `POST /courses/{id}/modules/` (course staff) | `title` non-empty, `position` integer >= 0; `description` optional (defaults to empty string) | `module` with the module fields above |
+| `POST /courses/{id}/thumbnail/` (course staff) | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | Updated `course`, including `thumbnail_url` |
+| `GET /modules/{id}/lessons/` | None | `results[]`: `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value` |
+| `POST /modules/{id}/resources/` (course staff) | Multipart `file`: PDF, PPT/PPTX, MP3, MP4, JPG/JPEG, PNG, or WebP; maximum 100 MB | `path`, temporary `signed_url`, and `expires_in` seconds |
+| `POST /modules/{id}/resources/signed-url/` (enrolled Student or course staff) | `path` returned by the upload route | Fresh `signed_url` and `expires_in` seconds |
+| `POST /modules/{id}/lessons/` (course staff) | `title`, `position`, and `type` required; optional `notes` object, `content_url` string/null (max 2048 chars), `xp_value` integer >= 0 (default 0) | `lesson` with the lesson fields above |
+| `POST /lessons/{id}/complete/` (Student) | Empty body only | `progress` object with `id`, `user_id`, `lesson_id`, `completed_at` |
+| `GET /lesson-progress/` (Student) | None | `results[]`: `id`, `user_id`, `lesson_id`, `completed_at` |
+| `GET /lessons/{id}/quizzes/` | None | `results[]`: `id`, `objectives`, `lesson_id`, `xp_value`, `created_at`, `updated_at` |
+| `POST /lessons/{id}/quizzes/` (course staff) | `objectives` required; `xp_value` integer >= 0 (default 0) | `quiz` with the quiz fields above |
+| `POST /quizzes/{id}/questions/` (course staff) | `question` non-empty; `question_no` integer >= 1 | `question`: `id`, `question`, `quizzes_id`, `question_no` |
+| `GET /quizzes/{id}/questions/` | None; answer key is omitted for learners | `results[]`: `id`, `question`, `question_no`, `answers`, `correct_answer` (`null` for learners) |
+| `PUT /questions/{id}/options/` (course staff) | `answers`: non-empty array of non-empty strings; `correct_answer`: one exact member of `answers` | `options`: `id`, `question_id`, `answers` (never returns `correct_answer`) |
+| `POST /quizzes/{id}/attempts/` (Student) | `answers`: non-empty object mapping each question UUID to a selected answer string | `attempt`: `id`, `user_id`, `score`, `is_passed`, `quiz_id`, `taken_at`, `total_qns`, `created_at`, `updated_at` |
+| `GET /quizzes/{id}/attempts/` | None; students see their own, staff see course attempts | `results[]` with the attempt fields above |
+| `POST /modules/{id}/assignments/` (course staff) | `questions` required; optional `total_score` integer >= 0 or `null` | `assignment`: `id`, `questions`, `module_id`, `total_score` |
+| `POST /assignments/{id}/submissions/` (Student) | `upload_url` required, non-empty, max 2048 chars | `submission`: `id`, `upload_url`, `user_id`, `module_id`, `xp_value`, `score`, `created_at`, `updated_at`, `assignment_id` |
+| `GET /assignments/{id}/submissions/` | None; students see their own, staff see all for that assignment | `results[]` with the submission fields above |
+| `PATCH /assignment-submissions/{id}/` (course staff) | At least one of `score` (integer >= 0) or `xp_value` (integer >= 0); score cannot exceed the assignment's `total_score` | `submission` with the submission fields above |
+| `POST /courses/{id}/forum/` (course staff) | Empty body only | `forum`: `id`, `course_id`, `created_at`, `updated_at` |
+| `POST /forums/{id}/discussions/` (participant) | `title` required | `discussion`: `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by` |
+| `POST /discussions/{id}/posts/` (participant) | `body` required; optional `parent_id` UUID/null (must be a post in this discussion) | `post`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |
+| `POST /lessons/{id}/comments/` (enrolled Student) | `description` required; optional `upload_url` non-empty string/null (max 2048 chars) | `comment`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
+| `POST /certificates/` (course staff) | `course_id`, `user_id` UUIDs required | `certificate`: `id`, `course_id`, `user_id`, `issued_at` |
+| `GET /xp/` (Student) | None | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; `total_points` |
+
+For `PATCH`/`DELETE` resource routes, the detail route table above lists the supported methods. `PATCH` accepts only the resource's editable fields from its create contract and requires at least one field. `GET` detail responses are wrapped as the singular object name (for example `{"lesson":{...}}`). Resource list endpoints return the same fields as their corresponding detail objects unless the table above specifies a reduced field set.
+
+#### Content update fields
+
+`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `objectives`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `questions`, `total_score`. The corresponding fields can be set independently; an empty object is rejected.
+
+#### Community update fields
+
+`PATCH /discussions/{id}/` accepts `title`; `PATCH /posts/{id}/` accepts `body`; `PATCH /comments/{id}/` accepts `description` and/or `upload_url`. Authors may edit/delete their own discussion, post, or comment; course staff may also edit/delete items for their course. Students can create discussions and replies only in courses where they are enrolled. Only enrolled students can create lesson comments.
+
+The endpoint limits are intentional: categories 100; course list 50; modules 100; lessons 200; quizzes 100; quiz attempts 200; assignments 100; submissions 200; discussions 200; posts 500; comments 500; certificates 200 for students/500 for staff; XP events 1,000. Analytics use bounded internal data reads. Treat these list responses as bounded results; there is no query pagination contract for the frontend.
+
+#### Read models and analytics response fields
+
+| Read | Response fields |
+| --- | --- |
+| `GET /courses/`, `GET /courses/{id}/` | `id`, `title`, `slug`, `summary`, `description`, `level`, `instructor_id`, `status`, `category_id`, `price`, `currency`, `outcomes`, `requirements`, `thumbnail_url`, `created_at`, `updated_at`; list wrapper is `results`, detail wrapper is `course` |
+| `GET /courses/{id}/instructor/` | `instructor`: `id`, `first_name`, `second_name`, `avatar`, `country`, `socials`, `bio`; email and phone are excluded |
+| `GET /me/` | `profile`: `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, `bio` |
+| `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `created_at`, `updated_at`, `completed_at` |
+| `GET /modules/{id}/`, module list | `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`; detail wrapper is `module` |
+| `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`; detail wrapper is `lesson` |
+| `GET /quizzes/{id}/`, quiz list | `id`, `objectives`, `lesson_id`, `xp_value`, `created_at`, `updated_at`; detail wrapper is `quiz` |
+| `GET /assignments/{id}/`, assignment list | `id`, `questions`, `module_id`, `total_score`; detail wrapper is `assignment` |
+| `GET /courses/{id}/forum/` | `forum`: `id`, `course_id`, `created_at`, `updated_at`; returns `null` if no forum exists |
+| `GET /forums/{id}/discussions/`, discussion detail | `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by`; list wrapper is `results`, detail wrapper is `discussion` |
+| `GET /discussions/{id}/posts/` | `results[]`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |
+| `GET /lessons/{id}/comments/` | `results[]`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
+| `GET /certificates/` | `results[]`: `id`, `course_id`, `user_id`, `issued_at`; students receive their own, course staff receive certificates visible under their RLS access |
+
+`GET /analytics/student/` returns `analytics` with `courses_enrolled`, `courses_completed`, `course_progress[]` (`course`, `enrolled_at`, `lessons_total`, `lessons_completed`, `completion_percent`, `completed`), `lessons_completed`, `quiz_attempts`, `quizzes_passed`, `quiz_accuracy_percent`, `xp_total`, and `certificates[]`. A zero-lesson course reports `0` percent and is not marked completed.
+
+`GET /analytics/tutor/` returns `analytics` with `courses_managed`, distinct `students_enrolled`, and `course_metrics[]`; each metric contains a `course` object (`id`, `title`, `slug`, `instructor_id`, `status`), `students_enrolled`, `students_completed`, and `average_progress_percent`. Tutors see assigned courses; Admins see all courses.
+
+## 9. Analytics
+
+### `GET /analytics/student/`
+
+Student-only. Returns the caller's enrollment and completed-course counts, per-course lesson completion totals and percentage, quiz attempts/passes/accuracy, XP total, and issued certificates. A course is completed when all its lessons are marked complete. Quiz accuracy is total correct answers divided by total questions across attempts. No other student's information is returned.
+
+### `GET /analytics/tutor/`
+
+Tutor-only for courses assigned to that tutor; Admins see all courses. Returns courses managed, distinct enrolled students, and per-course enrollment count, number of students completing all lessons, and average lesson completion percentage. Empty courses or courses without enrollments report 0% rather than a divide-by-zero result.
+
+## 10. Error responses and local validation
+
+API errors use `{"error": "message"}`. `400` means invalid input, `401` missing/invalid token, `403` forbidden, `404` inaccessible/missing resource, `409` duplicate or incomplete prerequisite (such as certificate eligibility), `502` Supabase request failure, and `503` missing Supabase configuration. The API maps database constraint conflicts to `409`.
+
+The API uses the user's Supabase token and RLS, but no live Supabase project is configured by these local tests. Apply all migrations in `supabase/migrations/` to a test Supabase project and test with separate Student, Tutor, and Admin accounts before production deployment. The API does not expose a login endpoint; Supabase Auth is the login provider.

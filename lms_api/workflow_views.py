@@ -1,0 +1,1460 @@
+import logging
+import re
+from pathlib import Path
+from uuid import uuid4
+
+from django.core.files.uploadedfile import TemporaryUploadedFile, UploadedFile
+from django.http import HttpRequest, JsonResponse
+from django.utils import timezone
+from postgrest.exceptions import APIError
+from storage3.exceptions import StorageApiError
+
+from .views import (
+    ApiProblem,
+    COURSE_FIELDS,
+    _authenticated_user,
+    _json_body,
+    _require_role,
+    _token,
+    _uuid,
+    api_errors,
+    api_methods,
+)
+from .supabase_client import get_supabase_client
+
+MODULE_FIELDS = 'id,title,description,position,course_id,created_at,updated_at'
+LESSON_FIELDS = (
+    'id,title,position,type,notes,module_id,content_url,xp_value'
+)
+QUIZ_FIELDS = 'id,objectives,lesson_id,xp_value,created_at,updated_at'
+QUESTION_FIELDS = 'id,question,quizzes_id,question_no'
+ASSIGNMENT_FIELDS = 'id,questions,module_id,total_score'
+UPLOAD_FIELDS = (
+    'id,upload_url,user_id,module_id,xp_value,score,created_at,updated_at,assignment_id'
+)
+DISCUSSION_FIELDS = (
+    'id,title,forum_id,profile_image,created_at,updated_at,created_by'
+)
+POST_FIELDS = 'id,discussion_id,user_id,body,parent_id,created_at'
+COMMENT_FIELDS = (
+    'id,description,user_id,lesson_id,upload_url,created_at,updated_at'
+)
+LESSON_TYPES = {'Video', 'Audio', 'Text', 'Pdf', 'PPT'}
+logger = logging.getLogger(__name__)
+PROFILE_IMAGE_BUCKET = 'Profile_Images'
+RESOURCE_BUCKET = 'Resources'
+COURSE_THUMBNAIL_BUCKET = 'Course_Thumbnails'
+PROFILE_IMAGE_TYPES = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+}
+RESOURCE_FILE_TYPES = {
+    **PROFILE_IMAGE_TYPES,
+    '.pdf': 'application/pdf',
+    '.ppt': 'application/vnd.ms-powerpoint',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.mp3': 'audio/mpeg',
+    '.mp4': 'video/mp4',
+}
+PROFILE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+RESOURCE_MAX_BYTES = 100 * 1024 * 1024
+RESOURCE_SIGNED_URL_TTL = 3600
+
+
+def _client(request: HttpRequest):
+    authorization = request.headers.get('Authorization')
+    return get_supabase_client(_token(request) if authorization else None)
+
+
+def _all_rows(query, page_size: int = 1000) -> list[dict]:
+    records = []
+    start = 0
+    while True:
+        page = query.range(start, start + page_size - 1).execute().data
+        records.extend(page)
+        if len(page) < page_size:
+            return records
+        start += page_size
+
+
+def _get_one(client, table: str, fields: str, **filters) -> dict | None:
+    query = client.table(table).select(fields)
+    for name, value in filters.items():
+        query = query.eq(name, value)
+    response = query.maybe_single().execute()
+    return response.data if response is not None else None
+
+
+def _course_for_module(client, module_id: str) -> str:
+    row = _get_one(client, 'module', 'id,course_id', id=module_id)
+    if not row:
+        raise ApiProblem(404, 'Module not found.')
+    return row['course_id']
+
+
+def _course_for_lesson(client, lesson_id: str) -> tuple[str, str]:
+    lesson = _get_one(client, 'lesson', 'id,module_id', id=lesson_id)
+    if not lesson:
+        raise ApiProblem(404, 'Lesson not found.')
+    return _course_for_module(client, lesson['module_id']), lesson['module_id']
+
+
+def _course_for_quiz(client, quiz_id: str) -> tuple[str, str]:
+    quiz = _get_one(client, 'quizzes', 'id,lesson_id', id=quiz_id)
+    if not quiz:
+        raise ApiProblem(404, 'Quiz not found.')
+    course_id, _ = _course_for_lesson(client, quiz['lesson_id'])
+    return course_id, quiz['lesson_id']
+
+
+def _course_for_assignment(client, assignment_id: str) -> tuple[str, str]:
+    assignment = _get_one(client, 'assignment', 'id,module_id', id=assignment_id)
+    if not assignment:
+        raise ApiProblem(404, 'Assignment not found.')
+    return _course_for_module(client, assignment['module_id']), assignment['module_id']
+
+
+def _require_course_staff(client, profile: dict, course_id: str) -> dict:
+    role = str(profile.get('role', '')).strip().lower()
+    if role not in {'tutor', 'admin'}:
+        raise ApiProblem(403, 'You do not have permission to perform this action.')
+    course = _get_one(client, 'course', 'id,instructor_id', id=course_id)
+    if not course:
+        raise ApiProblem(404, 'Course not found.')
+    if role == 'tutor' and course.get('instructor_id') != profile['id']:
+        raise ApiProblem(403, 'Tutors can only manage their own courses.')
+    return course
+
+
+def _require_enrollment(client, profile: dict, course_id: str) -> dict:
+    enrollment = _get_one(
+        client,
+        'enrollment',
+        'id,user_id,course_id',
+        user_id=profile['id'],
+        course_id=course_id,
+    )
+    if not enrollment:
+        raise ApiProblem(403, 'Enrollment in this course is required.')
+    return enrollment
+
+
+def _authorize_course_read(client, request: HttpRequest, course_id: str) -> dict | None:
+    if not request.headers.get('Authorization'):
+        return None
+    _, profile = _authenticated_user(request)
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_enrollment(client, profile, course_id)
+    else:
+        _require_course_staff(client, profile, course_id)
+    return profile
+
+
+def _insert(client, table: str, record: dict, fields: str) -> dict:
+    row = {'id': str(uuid4()), **record}
+    result = client.table(table).insert(row).select(fields).execute().data
+    if not result:
+        raise ApiProblem(502, 'The database did not return the created record.')
+    return result[0]
+
+
+def _update(client, table: str, record_id: str, values: dict, fields: str) -> dict:
+    result = (
+        client.table(table)
+        .update(values)
+        .eq('id', record_id)
+        .select(fields)
+        .execute()
+        .data
+    )
+    if not result:
+        raise ApiProblem(404, 'Record not found or you do not have permission to update it.')
+    return result[0]
+
+
+def _delete(client, table: str, record_id: str):
+    result = (
+        client.table(table)
+        .delete()
+        .eq('id', record_id)
+        .select('id')
+        .execute()
+        .data
+    )
+    if not result:
+        raise ApiProblem(404, 'Record not found or you do not have permission to delete it.')
+
+
+def _allowed(payload: dict, allowed: set[str], label: str) -> dict:
+    unexpected = set(payload) - allowed
+    if unexpected:
+        raise ApiProblem(400, f'Unsupported {label} fields: {", ".join(sorted(unexpected))}.')
+    return payload
+
+
+def _text(payload: dict, field: str, *, required: bool = False, allow_empty: bool = False):
+    if field not in payload:
+        if required:
+            raise ApiProblem(400, f'{field} is required.')
+        return
+    value = payload[field]
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise ApiProblem(400, f'{field} must be a non-empty string.')
+
+
+def _integer(payload: dict, field: str, *, minimum: int = 0, required: bool = False):
+    if field not in payload:
+        if required:
+            raise ApiProblem(400, f'{field} is required.')
+        return
+    value = payload[field]
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ApiProblem(400, f'{field} must be an integer greater than or equal to {minimum}.')
+
+
+def _body_string(payload: dict, field: str) -> str:
+    _text(payload, field, required=True)
+    return payload[field].strip()
+
+
+def _upload_details(
+    request: HttpRequest,
+    allowed_types: dict[str, str],
+    maximum_size: int,
+    label: str,
+) -> tuple[UploadedFile, str, str]:
+    uploaded_file = request.FILES.get('file')
+    if uploaded_file is None:
+        raise ApiProblem(400, 'A file is required in the "file" field.')
+    extension = Path(uploaded_file.name).suffix.lower()
+    content_type = allowed_types.get(extension)
+    if content_type is None:
+        raise ApiProblem(415, f'Unsupported {label} file type.')
+    if uploaded_file.size == 0:
+        raise ApiProblem(400, 'The uploaded file is empty.')
+    if uploaded_file.size > maximum_size:
+        raise ApiProblem(413, f'{label} files must not exceed {maximum_size // (1024 * 1024)} MB.')
+    return uploaded_file, extension, content_type
+
+
+def _upload_payload(uploaded_file: UploadedFile) -> bytes | str:
+    if isinstance(uploaded_file, TemporaryUploadedFile):
+        return uploaded_file.temporary_file_path()
+    uploaded_file.seek(0)
+    return uploaded_file.read()
+
+
+def _upload_to_storage(
+    client,
+    bucket_name: str,
+    path: str,
+    uploaded_file: UploadedFile,
+    content_type: str,
+):
+    return client.storage.from_(bucket_name).upload(
+        path,
+        _upload_payload(uploaded_file),
+        {'content-type': content_type},
+    )
+
+
+def _resource_signed_url(client, path: str) -> str:
+    result = client.storage.from_(RESOURCE_BUCKET).create_signed_url(
+        path,
+        RESOURCE_SIGNED_URL_TTL,
+    )
+    signed_url = result.get('signedURL')
+    if not signed_url:
+        raise ApiProblem(502, 'Supabase Storage did not return a signed URL.')
+    return signed_url
+
+
+def _remove_storage_object(client, bucket_name: str, path: str):
+    try:
+        client.storage.from_(bucket_name).remove([path])
+    except StorageApiError:
+        logger.exception('Could not remove an incomplete Supabase Storage upload.')
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def categories(request: HttpRequest):
+    if request.method == 'GET':
+        rows = _all_rows(_client(request).table('categories').select(
+            'id,name,slug,description,created_at,updated_at'
+        ).order('name').limit(100))
+        return JsonResponse({'results': rows})
+
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    payload = _allowed(_json_body(request), {'name', 'slug', 'description'}, 'category')
+    for field in ('name', 'slug'):
+        _text(payload, field, required=True)
+    _text(payload, 'description', allow_empty=True)
+    record = {
+        'name': payload['name'].strip(),
+        'slug': payload['slug'].strip(),
+        'description': payload.get('description', ''),
+    }
+    return JsonResponse({
+        'category': _insert(
+            client,
+            'categories',
+            record,
+            'id,name,slug,description,created_at,updated_at',
+        ),
+    }, status=201)
+
+
+@api_errors
+@api_methods('POST')
+def upload_profile_image(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    uploaded_file, extension, content_type = _upload_details(
+        request,
+        PROFILE_IMAGE_TYPES,
+        PROFILE_IMAGE_MAX_BYTES,
+        'Profile image',
+    )
+    path = f'{profile["id"]}/{uuid4().hex}{extension}'
+    bucket = client.storage.from_(PROFILE_IMAGE_BUCKET)
+    _upload_to_storage(client, PROFILE_IMAGE_BUCKET, path, uploaded_file, content_type)
+    avatar_url = bucket.get_public_url(path)
+    try:
+        client.rpc('set_own_profile_avatar', {'p_avatar_url': avatar_url}).execute()
+    except APIError:
+        _remove_storage_object(client, PROFILE_IMAGE_BUCKET, path)
+        raise
+    return JsonResponse({'avatar': avatar_url, 'path': path}, status=201)
+
+
+@api_errors
+@api_methods('POST')
+def module_resources(request: HttpRequest, module_id: str):
+    module_id = _uuid(module_id, 'module_id')
+    client, profile = _authenticated_user(request)
+    course_id = _course_for_module(client, module_id)
+    _require_course_staff(client, profile, course_id)
+    uploaded_file, extension, content_type = _upload_details(
+        request,
+        RESOURCE_FILE_TYPES,
+        RESOURCE_MAX_BYTES,
+        'Resource',
+    )
+    path = f'{course_id}/{module_id}/{uuid4().hex}{extension}'
+    _upload_to_storage(client, RESOURCE_BUCKET, path, uploaded_file, content_type)
+    try:
+        signed_url = _resource_signed_url(client, path)
+    except StorageApiError:
+        _remove_storage_object(client, RESOURCE_BUCKET, path)
+        raise
+    return JsonResponse({
+        'path': path,
+        'signed_url': signed_url,
+        'expires_in': RESOURCE_SIGNED_URL_TTL,
+    }, status=201)
+
+
+@api_errors
+@api_methods('POST')
+def course_thumbnail(request: HttpRequest, course_id: str):
+    course_id = _uuid(course_id, 'course_id')
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    uploaded_file, extension, content_type = _upload_details(
+        request,
+        PROFILE_IMAGE_TYPES,
+        PROFILE_IMAGE_MAX_BYTES,
+        'Course thumbnail',
+    )
+    path = f'{course_id}/{uuid4().hex}{extension}'
+    _upload_to_storage(
+        client,
+        COURSE_THUMBNAIL_BUCKET,
+        path,
+        uploaded_file,
+        content_type,
+    )
+    thumbnail_url = client.storage.from_(COURSE_THUMBNAIL_BUCKET).get_public_url(path)
+    try:
+        response = (
+            client.table('course')
+            .update({
+                'thumbnail_url': thumbnail_url,
+                'updated_at': timezone.now().isoformat(),
+            })
+            .eq('id', course_id)
+            .select(COURSE_FIELDS)
+            .execute()
+        )
+    except APIError:
+        _remove_storage_object(client, COURSE_THUMBNAIL_BUCKET, path)
+        raise
+    if not response.data:
+        _remove_storage_object(client, COURSE_THUMBNAIL_BUCKET, path)
+        raise ApiProblem(404, 'Course not found or you do not have permission to update it.')
+    return JsonResponse({'course': response.data[0]}, status=200)
+
+
+@api_errors
+@api_methods('POST')
+def module_resource_signed_url(request: HttpRequest, module_id: str):
+    module_id = _uuid(module_id, 'module_id')
+    client, profile = _authenticated_user(request)
+    course_id = _course_for_module(client, module_id)
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_enrollment(client, profile, course_id)
+    else:
+        _require_course_staff(client, profile, course_id)
+
+    payload = _allowed(_json_body(request), {'path'}, 'resource')
+    path = _body_string(payload, 'path')
+    prefix = f'{course_id}/{module_id}/'
+    filename = path.removeprefix(prefix) if path.startswith(prefix) else ''
+    if (
+        re.fullmatch(r'[0-9a-f]{32}\.[a-z0-9]+', filename) is None
+        or Path(filename).suffix.lower() not in RESOURCE_FILE_TYPES
+    ):
+        raise ApiProblem(400, 'path must identify a resource uploaded for this module.')
+
+    signed_url = _resource_signed_url(client, path)
+    return JsonResponse({
+        'signed_url': signed_url,
+        'expires_in': RESOURCE_SIGNED_URL_TTL,
+    })
+
+
+@api_errors
+@api_methods('PATCH', 'DELETE')
+def category_detail(request: HttpRequest, category_id: str):
+    category_id = _uuid(category_id, 'category_id')
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    if request.method == 'DELETE':
+        _delete(client, 'categories', category_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'name', 'slug', 'description'}, 'category')
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one category field to update.')
+    for field in ('name', 'slug'):
+        _text(payload, field)
+        if field in payload:
+            payload[field] = payload[field].strip()
+    _text(payload, 'description', allow_empty=True)
+    return JsonResponse({
+        'category': _update(
+            client,
+            'categories',
+            category_id,
+            payload,
+            'id,name,slug,description,created_at,updated_at',
+        ),
+    })
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def course_modules(request: HttpRequest, course_id: str):
+    course_id = _uuid(course_id, 'course_id')
+    client = _client(request)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        rows = _all_rows(
+            client.table('module')
+            .select(MODULE_FIELDS)
+            .eq('course_id', course_id)
+            .order('position')
+            .limit(100)
+        )
+        return JsonResponse({'results': rows})
+
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    payload = _allowed(_json_body(request), {'title', 'description', 'position'}, 'module')
+    _text(payload, 'title', required=True)
+    _text(payload, 'description', allow_empty=True)
+    _integer(payload, 'position', required=True)
+    record = {
+        'course_id': course_id,
+        'title': payload['title'].strip(),
+        'description': payload.get('description', ''),
+        'position': payload['position'],
+    }
+    return JsonResponse({'module': _insert(client, 'module', record, MODULE_FIELDS)}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'PATCH', 'DELETE')
+def module_detail(request: HttpRequest, module_id: str):
+    module_id = _uuid(module_id, 'module_id')
+    client = _client(request)
+    course_id = _course_for_module(client, module_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        return JsonResponse({'module': _get_one(client, 'module', MODULE_FIELDS, id=module_id)})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    if request.method == 'DELETE':
+        _delete(client, 'module', module_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'title', 'description', 'position'}, 'module')
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one module field to update.')
+    _text(payload, 'title')
+    _text(payload, 'description', allow_empty=True)
+    _integer(payload, 'position')
+    return JsonResponse({'module': _update(client, 'module', module_id, payload, MODULE_FIELDS)})
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def module_lessons(request: HttpRequest, module_id: str):
+    module_id = _uuid(module_id, 'module_id')
+    client = _client(request)
+    course_id = _course_for_module(client, module_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        rows = _all_rows(
+            client.table('lesson')
+            .select(LESSON_FIELDS)
+            .eq('module_id', module_id)
+            .order('position')
+            .limit(200)
+        )
+        return JsonResponse({'results': rows})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    payload = _allowed(
+        _json_body(request),
+        {'title', 'position', 'type', 'notes', 'content_url', 'xp_value'},
+        'lesson',
+    )
+    for field in ('title', 'type'):
+        _text(payload, field, required=True)
+    if payload['type'] not in LESSON_TYPES:
+        raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, or PPT.')
+    _integer(payload, 'position', required=True)
+    _integer(payload, 'xp_value')
+    notes = payload.get('notes', {})
+    if not isinstance(notes, dict):
+        raise ApiProblem(400, 'notes must be a JSON object.')
+    content_url = payload.get('content_url')
+    if content_url is not None and (not isinstance(content_url, str) or len(content_url) > 2048):
+        raise ApiProblem(400, 'content_url must be a string of at most 2048 characters or null.')
+    record = {
+        'title': payload['title'].strip(),
+        'position': payload['position'],
+        'type': payload['type'],
+        'notes': notes,
+        'module_id': module_id,
+        'content_url': content_url,
+        'xp_value': payload.get('xp_value', 0),
+    }
+    return JsonResponse({'lesson': _insert(client, 'lesson', record, LESSON_FIELDS)}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'PATCH', 'DELETE')
+def lesson_detail(request: HttpRequest, lesson_id: str):
+    lesson_id = _uuid(lesson_id, 'lesson_id')
+    client = _client(request)
+    course_id, _ = _course_for_lesson(client, lesson_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        return JsonResponse({'lesson': _get_one(client, 'lesson', LESSON_FIELDS, id=lesson_id)})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    if request.method == 'DELETE':
+        _delete(client, 'lesson', lesson_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(
+        _json_body(request),
+        {'title', 'position', 'type', 'notes', 'content_url', 'xp_value'},
+        'lesson',
+    )
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one lesson field to update.')
+    _text(payload, 'title')
+    _integer(payload, 'position')
+    _integer(payload, 'xp_value')
+    if 'type' in payload:
+        _text(payload, 'type')
+        if payload['type'] not in LESSON_TYPES:
+            raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, or PPT.')
+    if 'notes' in payload and not isinstance(payload['notes'], dict):
+        raise ApiProblem(400, 'notes must be a JSON object.')
+    if payload.get('content_url') is not None and (
+        not isinstance(payload['content_url'], str) or len(payload['content_url']) > 2048
+    ):
+        raise ApiProblem(400, 'content_url must be a string of at most 2048 characters or null.')
+    if 'title' in payload:
+        payload['title'] = payload['title'].strip()
+    return JsonResponse({'lesson': _update(client, 'lesson', lesson_id, payload, LESSON_FIELDS)})
+
+
+@api_errors
+@api_methods('POST')
+def complete_lesson(request: HttpRequest, lesson_id: str):
+    lesson_id = _uuid(lesson_id, 'lesson_id')
+    _, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    payload = _json_body(request) if request.body else {}
+    if payload:
+        raise ApiProblem(400, 'No request fields are accepted for lesson completion.')
+    client = get_supabase_client(_token(request))
+    progress = client.rpc('complete_lms_lesson', {'p_lesson_id': lesson_id}).execute().data
+    return JsonResponse({'progress': progress})
+
+
+@api_errors
+@api_methods('GET')
+def lesson_progress(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    query = (
+        client.table('lesson_progress')
+        .select('id,user_id,lesson_id,completed_at')
+        .eq('user_id', profile['id'])
+        .order('completed_at', desc=True)
+        .limit(10000)
+    )
+    return JsonResponse({'results': _all_rows(query)})
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def lesson_quizzes(request: HttpRequest, lesson_id: str):
+    lesson_id = _uuid(lesson_id, 'lesson_id')
+    client = _client(request)
+    course_id, _ = _course_for_lesson(client, lesson_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        rows = _all_rows(
+            client.table('quizzes')
+            .select(QUIZ_FIELDS)
+            .eq('lesson_id', lesson_id)
+            .order('created_at')
+            .limit(100)
+        )
+        return JsonResponse({'results': rows})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    payload = _allowed(_json_body(request), {'objectives', 'xp_value'}, 'quiz')
+    _text(payload, 'objectives', required=True)
+    _integer(payload, 'xp_value')
+    quiz = _insert(
+        client,
+        'quizzes',
+        {
+            'objectives': payload['objectives'].strip(),
+            'lesson_id': lesson_id,
+            'xp_value': payload.get('xp_value', 0),
+        },
+        QUIZ_FIELDS,
+    )
+    return JsonResponse({'quiz': quiz}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'PATCH', 'DELETE')
+def quiz_detail(request: HttpRequest, quiz_id: str):
+    quiz_id = _uuid(quiz_id, 'quiz_id')
+    client = _client(request)
+    course_id, _ = _course_for_quiz(client, quiz_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        return JsonResponse({'quiz': _get_one(client, 'quizzes', QUIZ_FIELDS, id=quiz_id)})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    if request.method == 'DELETE':
+        _delete(client, 'quizzes', quiz_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'objectives', 'xp_value'}, 'quiz')
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one quiz field to update.')
+    _text(payload, 'objectives')
+    _integer(payload, 'xp_value')
+    if 'objectives' in payload:
+        payload['objectives'] = payload['objectives'].strip()
+    return JsonResponse({'quiz': _update(client, 'quizzes', quiz_id, payload, QUIZ_FIELDS)})
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def quiz_questions(request: HttpRequest, quiz_id: str):
+    quiz_id = _uuid(quiz_id, 'quiz_id')
+    client = _client(request)
+    course_id, _ = _course_for_quiz(client, quiz_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        questions = client.rpc(
+            'get_lms_quiz_questions',
+            {'p_quiz_id': quiz_id},
+        ).execute().data
+        return JsonResponse({'results': questions})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    payload = _allowed(_json_body(request), {'question', 'question_no'}, 'question')
+    _text(payload, 'question', required=True)
+    _integer(payload, 'question_no', minimum=1, required=True)
+    question = _insert(
+        client,
+        'question',
+        {
+            'question': payload['question'].strip(),
+            'question_no': payload['question_no'],
+            'quizzes_id': quiz_id,
+        },
+        QUESTION_FIELDS,
+    )
+    return JsonResponse({'question': question}, status=201)
+
+
+@api_errors
+@api_methods('PATCH', 'DELETE')
+def question_detail(request: HttpRequest, question_id: str):
+    question_id = _uuid(question_id, 'question_id')
+    client = _client(request)
+    question = _get_one(client, 'question', QUESTION_FIELDS, id=question_id)
+    if not question:
+        raise ApiProblem(404, 'Question not found.')
+    course_id, _ = _course_for_quiz(client, question['quizzes_id'])
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    if request.method == 'DELETE':
+        _delete(client, 'question', question_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'question', 'question_no'}, 'question')
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one question field to update.')
+    _text(payload, 'question')
+    _integer(payload, 'question_no', minimum=1)
+    if 'question' in payload:
+        payload['question'] = payload['question'].strip()
+    return JsonResponse({
+        'question': _update(client, 'question', question_id, payload, QUESTION_FIELDS),
+    })
+
+
+@api_errors
+@api_methods('PUT')
+def question_options(request: HttpRequest, question_id: str):
+    question_id = _uuid(question_id, 'question_id')
+    client = _client(request)
+    question = _get_one(client, 'question', QUESTION_FIELDS, id=question_id)
+    if not question:
+        raise ApiProblem(404, 'Question not found.')
+    course_id, _ = _course_for_quiz(client, question['quizzes_id'])
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    payload = _allowed(_json_body(request), {'answers', 'correct_answer'}, 'answer option')
+    answers = payload.get('answers')
+    if (
+        not isinstance(answers, list)
+        or not answers
+        or any(not isinstance(answer, str) or not answer.strip() for answer in answers)
+    ):
+        raise ApiProblem(400, 'answers must be a non-empty list of non-empty strings.')
+    correct_answer = _body_string(payload, 'correct_answer')
+    if correct_answer not in answers:
+        raise ApiProblem(400, 'correct_answer must match one of the answers.')
+    result = client.rpc('save_lms_answer_options', {
+        'p_question_id': question_id,
+        'p_answers': answers,
+        'p_correct_answer': correct_answer,
+    }).execute().data
+    return JsonResponse({'options': result})
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def quiz_attempts(request: HttpRequest, quiz_id: str):
+    quiz_id = _uuid(quiz_id, 'quiz_id')
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student', 'tutor', 'admin')
+    course_id, _ = _course_for_quiz(client, quiz_id)
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_enrollment(client, profile, course_id)
+    else:
+        _require_course_staff(client, profile, course_id)
+    if request.method == 'GET':
+        query = client.table('quiz_table').select(
+            'id,user_id,score,is_passed,quiz_id,taken_at,total_qns,created_at,updated_at'
+        ).eq('quiz_id', quiz_id).order('taken_at', desc=True).limit(200)
+        if role == 'student':
+            query = query.eq('user_id', profile['id'])
+        return JsonResponse({'results': _all_rows(query)})
+    _require_role(profile, 'student')
+    payload = _allowed(_json_body(request), {'answers'}, 'quiz attempt')
+    answers = payload.get('answers')
+    if not isinstance(answers, dict) or not answers:
+        raise ApiProblem(400, 'answers must be a non-empty object keyed by question UUID.')
+    normalized = {}
+    for question_id, answer in answers.items():
+        normalized[_uuid(question_id, 'question_id')] = _body_string({'answer': answer}, 'answer')
+    result = client.rpc('submit_lms_quiz_attempt', {
+        'p_quiz_id': quiz_id,
+        'p_answers': normalized,
+    }).execute().data
+    return JsonResponse({'attempt': result}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def module_assignments(request: HttpRequest, module_id: str):
+    module_id = _uuid(module_id, 'module_id')
+    client = _client(request)
+    course_id = _course_for_module(client, module_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        rows = _all_rows(
+            client.table('assignment')
+            .select(ASSIGNMENT_FIELDS)
+            .eq('module_id', module_id)
+            .limit(100)
+        )
+        return JsonResponse({'results': rows})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    payload = _allowed(_json_body(request), {'questions', 'total_score'}, 'assignment')
+    _text(payload, 'questions', required=True)
+    if payload.get('total_score') is not None:
+        _integer(payload, 'total_score')
+    record = {
+        'questions': payload['questions'].strip(),
+        'module_id': module_id,
+        'total_score': payload.get('total_score'),
+    }
+    return JsonResponse({
+        'assignment': _insert(client, 'assignment', record, ASSIGNMENT_FIELDS),
+    }, status=201)
+
+
+@api_errors
+@api_methods('GET', 'PATCH', 'DELETE')
+def assignment_detail(request: HttpRequest, assignment_id: str):
+    assignment_id = _uuid(assignment_id, 'assignment_id')
+    client = _client(request)
+    course_id, _ = _course_for_assignment(client, assignment_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        return JsonResponse({
+            'assignment': _get_one(client, 'assignment', ASSIGNMENT_FIELDS, id=assignment_id),
+        })
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    if request.method == 'DELETE':
+        _delete(client, 'assignment', assignment_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'questions', 'total_score'}, 'assignment')
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one assignment field to update.')
+    _text(payload, 'questions')
+    if payload.get('total_score') is not None:
+        _integer(payload, 'total_score')
+    if 'questions' in payload:
+        payload['questions'] = payload['questions'].strip()
+    return JsonResponse({
+        'assignment': _update(client, 'assignment', assignment_id, payload, ASSIGNMENT_FIELDS),
+    })
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def assignment_submissions(request: HttpRequest, assignment_id: str):
+    assignment_id = _uuid(assignment_id, 'assignment_id')
+    client, profile = _authenticated_user(request)
+    assignment = _get_one(client, 'assignment', ASSIGNMENT_FIELDS, id=assignment_id)
+    if not assignment:
+        raise ApiProblem(404, 'Assignment not found.')
+    course_id = _course_for_module(client, assignment['module_id'])
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_enrollment(client, profile, course_id)
+    else:
+        _require_course_staff(client, profile, course_id)
+    if request.method == 'GET':
+        query = (
+            client.table('assignment_upload')
+            .select(UPLOAD_FIELDS)
+            .eq('assignment_id', assignment_id)
+            .order('created_at', desc=True)
+            .limit(200)
+        )
+        if role == 'student':
+            query = query.eq('user_id', profile['id'])
+        return JsonResponse({'results': _all_rows(query)})
+    _require_role(profile, 'student')
+    payload = _allowed(_json_body(request), {'upload_url'}, 'submission')
+    upload_url = _body_string(payload, 'upload_url')
+    if len(upload_url) > 2048:
+        raise ApiProblem(400, 'upload_url must be at most 2048 characters.')
+    upload = _insert(
+        client,
+        'assignment_upload',
+        {
+            'upload_url': upload_url,
+            'user_id': profile['id'],
+            'module_id': assignment['module_id'],
+            'assignment_id': assignment_id,
+        },
+        UPLOAD_FIELDS,
+    )
+    return JsonResponse({'submission': upload}, status=201)
+
+
+@api_errors
+@api_methods('PATCH')
+def assignment_submission_detail(request: HttpRequest, submission_id: str):
+    submission_id = _uuid(submission_id, 'submission_id')
+    client, profile = _authenticated_user(request)
+    upload = _get_one(client, 'assignment_upload', UPLOAD_FIELDS, id=submission_id)
+    if not upload:
+        raise ApiProblem(404, 'Submission not found.')
+    _require_course_staff(
+        client,
+        profile,
+        _course_for_module(client, upload['module_id']),
+    )
+    if upload.get('assignment_id'):
+        assignment = _get_one(
+            client,
+            'assignment',
+            ASSIGNMENT_FIELDS,
+            id=upload['assignment_id'],
+        )
+        total_score = assignment.get('total_score') if assignment else None
+    else:
+        total_score = None
+    payload = _allowed(_json_body(request), {'score', 'xp_value'}, 'submission review')
+    if not payload:
+        raise ApiProblem(400, 'Provide score or xp_value to review the submission.')
+    if 'score' in payload:
+        _integer(payload, 'score')
+    if 'xp_value' in payload:
+        _integer(payload, 'xp_value')
+    score = payload.get('score', upload.get('score'))
+    xp_value = payload.get('xp_value', upload.get('xp_value', 0))
+    if score is not None and total_score is not None and score > total_score:
+        raise ApiProblem(400, 'score cannot exceed the assignment total_score.')
+    submission = client.rpc('grade_lms_assignment_submission', {
+        'p_submission_id': submission_id,
+        'p_score': score,
+        'p_xp_value': xp_value,
+    }).execute().data
+    return JsonResponse({'submission': submission})
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def course_forum(request: HttpRequest, course_id: str):
+    course_id = _uuid(course_id, 'course_id')
+    client = _client(request)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        forum = _get_one(client, 'forums', 'id,course_id,created_at,updated_at', course_id=course_id)
+        return JsonResponse({'forum': forum})
+    client, profile = _authenticated_user(request)
+    _require_course_staff(client, profile, course_id)
+    if request.body and _json_body(request):
+        raise ApiProblem(400, 'No request fields are accepted when creating a course forum.')
+    forum = _insert(
+        client,
+        'forums',
+        {'course_id': course_id},
+        'id,course_id,created_at,updated_at',
+    )
+    return JsonResponse({'forum': forum}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def forum_discussions(request: HttpRequest, forum_id: str):
+    forum_id = _uuid(forum_id, 'forum_id')
+    client = _client(request)
+    forum = _get_one(client, 'forums', 'id,course_id', id=forum_id)
+    if not forum:
+        raise ApiProblem(404, 'Forum not found.')
+    if request.method == 'GET':
+        _authorize_course_read(client, request, forum['course_id'])
+        rows = _all_rows(
+            client.table('discussions')
+            .select(DISCUSSION_FIELDS)
+            .eq('forum_id', forum_id)
+            .order('created_at', desc=True)
+            .limit(200)
+        )
+        return JsonResponse({'results': rows})
+    client, profile = _authenticated_user(request)
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_enrollment(client, profile, forum['course_id'])
+    else:
+        _require_course_staff(client, profile, forum['course_id'])
+    payload = _allowed(_json_body(request), {'title'}, 'discussion')
+    _text(payload, 'title', required=True)
+    discussion = _insert(
+        client,
+        'discussions',
+        {
+            'title': payload['title'].strip(),
+            'forum_id': forum_id,
+            'profile_image': profile.get('avatar'),
+            'created_by': profile['id'],
+        },
+        DISCUSSION_FIELDS,
+    )
+    return JsonResponse({'discussion': discussion}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'PATCH', 'DELETE')
+def discussion_detail(request: HttpRequest, discussion_id: str):
+    discussion_id = _uuid(discussion_id, 'discussion_id')
+    client = _client(request)
+    discussion = _get_one(client, 'discussions', DISCUSSION_FIELDS, id=discussion_id)
+    if not discussion:
+        raise ApiProblem(404, 'Discussion not found.')
+    forum = _get_one(client, 'forums', 'id,course_id', id=discussion['forum_id'])
+    if not forum:
+        raise ApiProblem(404, 'Discussion forum not found.')
+    if request.method == 'GET':
+        _authorize_course_read(client, request, forum['course_id'])
+        return JsonResponse({'discussion': discussion})
+    client, profile = _authenticated_user(request)
+    role = str(profile.get('role', '')).strip().lower()
+    is_staff = role in {'tutor', 'admin'}
+    if is_staff:
+        _require_course_staff(client, profile, forum['course_id'])
+    elif discussion.get('created_by') != profile['id']:
+        raise ApiProblem(403, 'Only the discussion author or course staff may change it.')
+    if request.method == 'DELETE':
+        _delete(client, 'discussions', discussion_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'title'}, 'discussion')
+    if not payload:
+        raise ApiProblem(400, 'Provide a title to update.')
+    _text(payload, 'title', required=True)
+    payload['title'] = payload['title'].strip()
+    return JsonResponse({
+        'discussion': _update(client, 'discussions', discussion_id, payload, DISCUSSION_FIELDS),
+    })
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def discussion_posts(request: HttpRequest, discussion_id: str):
+    discussion_id = _uuid(discussion_id, 'discussion_id')
+    client = _client(request)
+    discussion = _get_one(client, 'discussions', DISCUSSION_FIELDS, id=discussion_id)
+    if not discussion:
+        raise ApiProblem(404, 'Discussion not found.')
+    forum = _get_one(client, 'forums', 'id,course_id', id=discussion['forum_id'])
+    if not forum:
+        raise ApiProblem(404, 'Discussion forum not found.')
+    if request.method == 'GET':
+        _authorize_course_read(client, request, forum['course_id'])
+        rows = _all_rows(
+            client.table('posts')
+            .select(POST_FIELDS)
+            .eq('discussion_id', discussion_id)
+            .order('created_at')
+            .limit(500)
+        )
+        return JsonResponse({'results': rows})
+    client, profile = _authenticated_user(request)
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_enrollment(client, profile, forum['course_id'])
+    else:
+        _require_course_staff(client, profile, forum['course_id'])
+    payload = _allowed(_json_body(request), {'body', 'parent_id'}, 'post')
+    _text(payload, 'body', required=True)
+    parent_id = payload.get('parent_id')
+    if parent_id is not None:
+        parent_id = _uuid(parent_id, 'parent_id')
+        parent = _get_one(client, 'posts', POST_FIELDS, id=parent_id)
+        if not parent or parent['discussion_id'] != discussion_id:
+            raise ApiProblem(400, 'parent_id must refer to a post in this discussion.')
+    post = _insert(
+        client,
+        'posts',
+        {
+            'discussion_id': discussion_id,
+            'user_id': profile['id'],
+            'body': payload['body'].strip(),
+            'parent_id': parent_id,
+        },
+        POST_FIELDS,
+    )
+    return JsonResponse({'post': post}, status=201)
+
+
+@api_errors
+@api_methods('PATCH', 'DELETE')
+def post_detail(request: HttpRequest, post_id: str):
+    post_id = _uuid(post_id, 'post_id')
+    client, profile = _authenticated_user(request)
+    post = _get_one(client, 'posts', POST_FIELDS, id=post_id)
+    if not post:
+        raise ApiProblem(404, 'Post not found.')
+    discussion = _get_one(client, 'discussions', DISCUSSION_FIELDS, id=post['discussion_id'])
+    forum = _get_one(client, 'forums', 'id,course_id', id=discussion['forum_id']) if discussion else None
+    if not forum:
+        raise ApiProblem(404, 'Discussion forum not found.')
+    role = str(profile.get('role', '')).strip().lower()
+    is_staff = role in {'tutor', 'admin'}
+    if is_staff:
+        _require_course_staff(client, profile, forum['course_id'])
+    elif post['user_id'] != profile['id']:
+        raise ApiProblem(403, 'Only the post author or course staff may change it.')
+    if request.method == 'DELETE':
+        _delete(client, 'posts', post_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'body'}, 'post')
+    _text(payload, 'body', required=True)
+    payload['body'] = payload['body'].strip()
+    return JsonResponse({'post': _update(client, 'posts', post_id, payload, POST_FIELDS)})
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def lesson_comments(request: HttpRequest, lesson_id: str):
+    lesson_id = _uuid(lesson_id, 'lesson_id')
+    client = _client(request)
+    course_id, _ = _course_for_lesson(client, lesson_id)
+    if request.method == 'GET':
+        _authorize_course_read(client, request, course_id)
+        rows = _all_rows(
+            client.table('comments')
+            .select(COMMENT_FIELDS)
+            .eq('lesson_id', lesson_id)
+            .order('created_at')
+            .limit(500)
+        )
+        return JsonResponse({'results': rows})
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    _require_enrollment(client, profile, course_id)
+    payload = _allowed(_json_body(request), {'description', 'upload_url'}, 'comment')
+    _text(payload, 'description', required=True)
+    upload_url = payload.get('upload_url')
+    if upload_url is not None and (
+        not isinstance(upload_url, str) or not upload_url.strip() or len(upload_url) > 2048
+    ):
+        raise ApiProblem(400, 'upload_url must be a non-empty string of at most 2048 characters or null.')
+    comment = _insert(
+        client,
+        'comments',
+        {
+            'description': payload['description'].strip(),
+            'user_id': profile['id'],
+            'lesson_id': lesson_id,
+            'upload_url': upload_url,
+        },
+        COMMENT_FIELDS,
+    )
+    return JsonResponse({'comment': comment}, status=201)
+
+
+@api_errors
+@api_methods('PATCH', 'DELETE')
+def comment_detail(request: HttpRequest, comment_id: str):
+    comment_id = _uuid(comment_id, 'comment_id')
+    client, profile = _authenticated_user(request)
+    comment = _get_one(client, 'comments', COMMENT_FIELDS, id=comment_id)
+    if not comment:
+        raise ApiProblem(404, 'Comment not found.')
+    course_id, _ = _course_for_lesson(client, comment['lesson_id'])
+    role = str(profile.get('role', '')).strip().lower()
+    is_staff = role in {'tutor', 'admin'}
+    if is_staff:
+        _require_course_staff(client, profile, course_id)
+    elif comment['user_id'] != profile['id']:
+        raise ApiProblem(403, 'Only the comment author or course staff may change it.')
+    if request.method == 'DELETE':
+        _delete(client, 'comments', comment_id)
+        return JsonResponse({'deleted': True})
+    payload = _allowed(_json_body(request), {'description', 'upload_url'}, 'comment')
+    if not payload:
+        raise ApiProblem(400, 'Provide description or upload_url to update.')
+    _text(payload, 'description')
+    if 'description' in payload:
+        payload['description'] = payload['description'].strip()
+    if payload.get('upload_url') is not None and (
+        not isinstance(payload['upload_url'], str)
+        or not payload['upload_url'].strip()
+        or len(payload['upload_url']) > 2048
+    ):
+        raise ApiProblem(400, 'upload_url must be a non-empty string of at most 2048 characters or null.')
+    return JsonResponse({
+        'comment': _update(client, 'comments', comment_id, payload, COMMENT_FIELDS),
+    })
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def certificates(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    role = str(profile.get('role', '')).strip().lower()
+    if request.method == 'GET':
+        if role == 'student':
+            rows = _all_rows(
+                client.table('certificate')
+                .select('id,course_id,user_id,issued_at')
+                .eq('user_id', profile['id'])
+                .order('issued_at', desc=True)
+                .limit(200)
+            )
+        elif role in {'tutor', 'admin'}:
+            rows = _all_rows(
+                client.table('certificate')
+                .select('id,course_id,user_id,issued_at')
+                .order('issued_at', desc=True)
+                .limit(500)
+            )
+        else:
+            raise ApiProblem(403, 'You do not have permission to perform this action.')
+        return JsonResponse({'results': rows})
+
+    _require_role(profile, 'tutor', 'admin')
+    payload = _allowed(_json_body(request), {'course_id', 'user_id'}, 'certificate')
+    course_id = _uuid(payload.get('course_id'), 'course_id')
+    user_id = _uuid(payload.get('user_id'), 'user_id')
+    _require_course_staff(client, profile, course_id)
+    complete = client.rpc('is_lms_course_complete', {
+        'p_user_id': user_id,
+        'p_course_id': course_id,
+    }).execute().data
+    if not complete:
+        raise ApiProblem(409, 'A certificate can only be issued after all course lessons are complete.')
+    certificate = _insert(
+        client,
+        'certificate',
+        {'course_id': course_id, 'user_id': user_id},
+        'id,course_id,user_id,issued_at',
+    )
+    return JsonResponse({'certificate': certificate}, status=201)
+
+
+@api_errors
+@api_methods('GET')
+def xp_events(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    rows = _all_rows(
+        client.table('xp_events')
+        .select('id,user_id,source_type,source_id,points')
+        .eq('user_id', profile['id'])
+        .limit(1000)
+    )
+    return JsonResponse({'results': rows, 'total_points': sum(row['points'] for row in rows)})
+
+
+@api_errors
+@api_methods('GET')
+def student_analytics(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    user_id = profile['id']
+    enrollments = _all_rows(
+        client.table('enrollment')
+        .select('id,course_id,created_at,completed_at')
+        .eq('user_id', user_id)
+        .limit(1000)
+    )
+    course_ids = list({row['course_id'] for row in enrollments})
+    courses = []
+    modules = []
+    lessons = []
+    progress = []
+    if course_ids:
+        courses = _all_rows(
+            client.table('course')
+            .select('id,title,slug')
+            .in_('id', course_ids)
+            .limit(1000)
+        )
+        modules = _all_rows(
+            client.table('module')
+            .select('id,course_id')
+            .in_('course_id', course_ids)
+            .limit(5000)
+        )
+        module_ids = [row['id'] for row in modules]
+        if module_ids:
+            lessons = _all_rows(
+                client.table('lesson')
+                .select('id,module_id')
+                .in_('module_id', module_ids)
+                .limit(10000)
+            )
+            lesson_ids = [row['id'] for row in lessons]
+            if lesson_ids:
+                progress = _all_rows(
+                    client.table('lesson_progress')
+                    .select('lesson_id,completed_at')
+                    .eq('user_id', user_id)
+                    .in_('lesson_id', lesson_ids)
+                    .limit(10000)
+                )
+    course_by_id = {row['id']: row for row in courses}
+    module_course = {row['id']: row['course_id'] for row in modules}
+    lesson_course = {row['id']: module_course[row['module_id']] for row in lessons}
+    completed_ids = {
+        row['lesson_id'] for row in progress if row.get('completed_at') is not None
+    }
+    completed_by_course = {}
+    lessons_by_course = {}
+    for lesson in lessons:
+        course_id = lesson_course[lesson['id']]
+        lessons_by_course[course_id] = lessons_by_course.get(course_id, 0) + 1
+        if lesson['id'] in completed_ids:
+            completed_by_course[course_id] = completed_by_course.get(course_id, 0) + 1
+    course_progress = []
+    for enrollment in enrollments:
+        course_id = enrollment['course_id']
+        total = lessons_by_course.get(course_id, 0)
+        done = completed_by_course.get(course_id, 0)
+        course_progress.append({
+            'course': course_by_id.get(course_id),
+            'enrolled_at': enrollment['created_at'],
+            'lessons_total': total,
+            'lessons_completed': done,
+            'completion_percent': round(done * 100 / total, 2) if total else 0,
+            'completed': bool(total and done == total),
+        })
+    attempts = _all_rows(
+        client.table('quiz_table')
+        .select('id,score,is_passed,total_qns,taken_at')
+        .eq('user_id', user_id)
+        .limit(10000)
+    )
+    xp = _all_rows(
+        client.table('xp_events')
+        .select('points')
+        .eq('user_id', user_id)
+        .limit(10000)
+    )
+    certs = _all_rows(
+        client.table('certificate')
+        .select('id,course_id,issued_at')
+        .eq('user_id', user_id)
+        .limit(1000)
+    )
+    possible = sum(row['total_qns'] for row in attempts)
+    correct = sum(row['score'] for row in attempts)
+    return JsonResponse({
+        'analytics': {
+            'courses_enrolled': len(enrollments),
+            'courses_completed': sum(1 for row in course_progress if row['completed']),
+            'course_progress': course_progress,
+            'lessons_completed': len(completed_ids),
+            'quiz_attempts': len(attempts),
+            'quizzes_passed': sum(1 for row in attempts if row['is_passed']),
+            'quiz_accuracy_percent': round(correct * 100 / possible, 2) if possible else 0,
+            'xp_total': sum(row['points'] for row in xp),
+            'certificates': certs,
+        },
+    })
+
+
+@api_errors
+@api_methods('GET')
+def tutor_analytics(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'tutor', 'admin')
+    courses_query = client.table('course').select('id,title,slug,instructor_id,status')
+    if str(profile.get('role', '')).strip().lower() == 'tutor':
+        courses_query = courses_query.eq('instructor_id', profile['id'])
+    courses = _all_rows(courses_query.order('created_at', desc=True).limit(1000))
+    course_ids = [row['id'] for row in courses]
+    modules = []
+    lessons = []
+    enrollments = []
+    progress = []
+    if course_ids:
+        modules = _all_rows(
+            client.table('module')
+            .select('id,course_id')
+            .in_('course_id', course_ids)
+            .limit(5000)
+        )
+        module_ids = [row['id'] for row in modules]
+        if module_ids:
+            lessons = _all_rows(
+                client.table('lesson')
+                .select('id,module_id')
+                .in_('module_id', module_ids)
+                .limit(10000)
+            )
+            lesson_ids = [row['id'] for row in lessons]
+            if lesson_ids:
+                progress = _all_rows(
+                    client.table('lesson_progress')
+                    .select('user_id,lesson_id,completed_at')
+                    .in_('lesson_id', lesson_ids)
+                    .limit(50000)
+                )
+        enrollments = _all_rows(
+            client.table('enrollment')
+            .select('user_id,course_id')
+            .in_('course_id', course_ids)
+            .limit(50000)
+        )
+    module_course = {row['id']: row['course_id'] for row in modules}
+    lesson_course = {row['id']: module_course[row['module_id']] for row in lessons}
+    completed = {
+        (row['user_id'], row['lesson_id'])
+        for row in progress
+        if row.get('completed_at') is not None
+    }
+    lessons_by_course = {}
+    for lesson in lessons:
+        course_id = lesson_course[lesson['id']]
+        lessons_by_course[course_id] = lessons_by_course.get(course_id, 0) + 1
+    enrollments_by_course = {}
+    for enrollment in enrollments:
+        enrollments_by_course.setdefault(enrollment['course_id'], []).append(enrollment['user_id'])
+    result = []
+    for course in courses:
+        course_id = course['id']
+        total_lessons = lessons_by_course.get(course_id, 0)
+        student_ids = enrollments_by_course.get(course_id, [])
+        progress_values = []
+        completed_students = 0
+        course_lessons = [row['id'] for row in lessons if lesson_course[row['id']] == course_id]
+        for student_id in student_ids:
+            done = sum((student_id, lesson_id) in completed for lesson_id in course_lessons)
+            progress_values.append(done * 100 / total_lessons if total_lessons else 0)
+            if total_lessons and done == total_lessons:
+                completed_students += 1
+        result.append({
+            'course': course,
+            'students_enrolled': len(student_ids),
+            'students_completed': completed_students,
+            'average_progress_percent': round(
+                sum(progress_values) / len(progress_values), 2
+            ) if progress_values else 0,
+        })
+    return JsonResponse({
+        'analytics': {
+            'courses_managed': len(courses),
+            'students_enrolled': len({row['user_id'] for row in enrollments}),
+            'course_metrics': result,
+        },
+    })
+
+
+@api_errors
+@api_methods('GET')
+def tutor_students(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'tutor', 'admin')
+    rows = _all_rows(client.rpc('get_tutor_student_enrollments'))
+    return JsonResponse({'results': rows})

@@ -1,0 +1,758 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client as DjangoClient, TestCase
+
+from .supabase_client import get_supabase_client
+from .views import ApiProblem, _validate_course_fields
+
+
+class FakePostgrestQuery:
+    def __init__(self, rows):
+        self.rows = rows
+        self.filters = {}
+        self.members = {}
+        self.start = 0
+        self.end = None
+        self.max_rows = None
+
+    def select(self, fields):
+        self.selected_fields = fields
+        return self
+
+    def eq(self, field, value):
+        self.filters[field] = value
+        return self
+
+    def in_(self, field, values):
+        self.members[field] = set(values)
+        return self
+
+    def order(self, field, desc=False):
+        self.ordering = (field, desc)
+        return self
+
+    def limit(self, count):
+        self.max_rows = count
+        return self
+
+    def range(self, start, end):
+        self.start = start
+        self.end = end
+        return self
+
+    def execute(self):
+        rows = [
+            row for row in self.rows
+            if all(row.get(field) == value for field, value in self.filters.items())
+            and all(row.get(field) in values for field, values in self.members.items())
+        ]
+        if self.end is not None:
+            rows = rows[self.start:self.end + 1]
+        elif self.max_rows is not None:
+            rows = rows[:self.max_rows]
+        return SimpleNamespace(data=rows)
+
+
+class LmsApiTests(TestCase):
+    def test_course_outcomes_and_requirements_must_be_text_lists(self):
+        payload = {
+            'outcomes': ['Build an application', 'Write tests'],
+            'requirements': ['Basic computer skills'],
+        }
+
+        self.assertEqual(
+            _validate_course_fields(payload, {'outcomes', 'requirements'}),
+            payload,
+        )
+
+        for field, value in (
+            ('outcomes', 'Build an application'),
+            ('requirements', ['Basic computer skills', 42]),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_fields(
+                        {field: value},
+                        {'outcomes', 'requirements'},
+                    )
+
+                self.assertEqual(error.exception.status, 400)
+                self.assertEqual(
+                    error.exception.message,
+                    f'{field} must be a list of strings.',
+                )
+
+    def test_course_thumbnail_url_is_nullable_and_limited(self):
+        self.assertEqual(
+            _validate_course_fields(
+                {'thumbnail_url': None},
+                {'thumbnail_url'},
+            ),
+            {'thumbnail_url': None},
+        )
+        self.assertEqual(
+            _validate_course_fields(
+                {'thumbnail_url': 'https://example.test/course.png'},
+                {'thumbnail_url'},
+            ),
+            {'thumbnail_url': 'https://example.test/course.png'},
+        )
+        for value in ('', 'x' * 2049):
+            with self.subTest(value_length=len(value)):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_fields(
+                        {'thumbnail_url': value},
+                        {'thumbnail_url'},
+                    )
+                self.assertEqual(error.exception.status, 400)
+
+    def test_course_certificate_flag_requires_boolean(self):
+        self.assertEqual(
+            _validate_course_fields(
+                {'certificate': True},
+                {'certificate'},
+            ),
+            {'certificate': True},
+        )
+        self.assertEqual(
+            _validate_course_fields(
+                {'certificate': False},
+                {'certificate'},
+            ),
+            {'certificate': False},
+        )
+        with self.assertRaises(ApiProblem) as error:
+            _validate_course_fields(
+                {'certificate': 'true'},
+                {'certificate'},
+            )
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(error.exception.message, 'certificate must be a boolean.')
+
+    def test_root_lists_api_and_documentation(self):
+        response = self.client.get('/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['documentation'], 'http://testserver/api/docs/')
+        self.assertIn(
+            {'method': 'GET, POST', 'path': '/api/courses/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'GET', 'path': '/api/analytics/student/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'POST', 'path': '/api/uploads/profile-image/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'POST', 'path': '/api/courses/{course_id}/thumbnail/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'GET', 'path': '/api/courses/{course_id}/instructor/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'GET', 'path': '/api/tutor/students/'},
+            response.json()['endpoints'],
+        )
+    def test_api_docs_serves_styled_html(self):
+        response = self.client.get('/api/docs/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'text/html; charset=utf-8')
+        self.assertIn(b'Techbridge LMS API', response.content)
+        self.assertIn(b'lms_api/api_docs.css', response.content)
+
+    def test_profile_requires_bearer_token(self):
+        response = self.client.get('/api/me/')
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {'error': 'A Supabase access token is required.'})
+
+    @patch('lms_api.workflow_views._authorize_course_read')
+    @patch('lms_api.workflow_views._client')
+    def test_course_forum_returns_null_when_no_forum_exists(self, get_client, authorize_course_read):
+        course_id = str(uuid4())
+        query = MagicMock()
+        query.select.return_value = query
+        query.eq.return_value = query
+        query.maybe_single.return_value.execute.return_value = None
+        client = MagicMock()
+        client.table.return_value = query
+        get_client.return_value = client
+
+        response = self.client.get(f'/api/courses/{course_id}/forum/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'forum': None})
+        authorize_course_read.assert_called_once()
+        self.assertIs(authorize_course_read.call_args.args[0], client)
+        self.assertEqual(authorize_course_read.call_args.args[2], course_id)
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_public_course_instructor_returns_only_public_profile_fields(self, get_client):
+        course_id = str(uuid4())
+        instructor = {
+            'id': str(uuid4()),
+            'first_name': 'Amina',
+            'second_name': 'Khan',
+            'avatar': 'https://example.test/avatar.png',
+            'country': 'Canada',
+            'socials': {'website': 'https://example.test'},
+            'bio': 'Experienced instructor focused on practical learning.',
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = [instructor]
+        get_client.return_value = client
+
+        response = self.client.get(f'/api/courses/{course_id}/instructor/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'instructor': instructor})
+        get_client.assert_called_once_with(None)
+        client.rpc.assert_called_once_with(
+            'get_public_course_instructor',
+            {'p_course_id': course_id},
+        )
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_public_course_instructor_returns_404_when_missing(self, get_client):
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = []
+        get_client.return_value = client
+
+        response = self.client.get(f'/api/courses/{uuid4()}/instructor/')
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {'error': 'Course or instructor not found.'})
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_api_write_from_frontend_origin_is_not_blocked_by_csrf(self, authenticated_user):
+        authenticated_user.return_value = (
+            MagicMock(),
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        client = DjangoClient(enforce_csrf_checks=True)
+
+        response = client.post(
+            '/api/categories/',
+            data={'name': 'Technology', 'slug': 'technology'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+            HTTP_ORIGIN='http://localhost:3002',
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {
+            'error': 'You do not have permission to perform this action.',
+        })
+
+    def test_supabase_access_token_is_used_by_storage_client(self):
+        with (
+            patch.dict('os.environ', {
+                'SUPABASE_URL': 'https://example.supabase.co',
+                'SUPABASE_ANON_KEY': 'anon-key',
+            }),
+            patch('lms_api.supabase_client.create_client') as create_client,
+        ):
+            client = MagicMock()
+            create_client.return_value = client
+
+            get_supabase_client('user-access-token')
+
+        options = create_client.call_args.kwargs['options']
+        self.assertEqual(
+            options.headers['Authorization'],
+            'Bearer user-access-token',
+        )
+        client.postgrest.auth.assert_called_once_with('user-access-token')
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_profile_image_upload_saves_public_avatar_url(self, authenticated_user):
+        user_id = str(uuid4())
+        client = MagicMock()
+        bucket = client.storage.from_.return_value
+        avatar_url = 'https://example.supabase.co/storage/v1/object/public/Profile_Images/avatar.png'
+        bucket.get_public_url.return_value = avatar_url
+        authenticated_user.return_value = (
+            client,
+            {'id': user_id, 'role': 'Student'},
+        )
+
+        response = self.client.post(
+            '/api/uploads/profile-image/',
+            {'file': SimpleUploadedFile('avatar.PNG', b'image-bytes')},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['avatar'], avatar_url)
+        path = response.json()['path']
+        self.assertTrue(path.startswith(f'{user_id}/'))
+        bucket.upload.assert_called_once()
+        client.rpc.assert_called_once_with(
+            'set_own_profile_avatar',
+            {'p_avatar_url': avatar_url},
+        )
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_profile_image_upload_rejects_unsupported_file_types(self, authenticated_user):
+        client = MagicMock()
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Student'},
+        )
+
+        response = self.client.post(
+            '/api/uploads/profile-image/',
+            {'file': SimpleUploadedFile('avatar.svg', b'<svg/>')},
+        )
+
+        self.assertEqual(response.status_code, 415)
+        client.storage.from_.assert_not_called()
+
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_course_staff_can_upload_module_resource(
+        self,
+        authenticated_user,
+        course_for_module,
+        require_course_staff,
+    ):
+        module_id, course_id = str(uuid4()), str(uuid4())
+        client = MagicMock()
+        client.storage.from_.return_value.create_signed_url.return_value = {
+            'signedURL': 'https://example.test/signed',
+            'signedUrl': 'https://example.test/signed',
+        }
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        course_for_module.return_value = course_id
+
+        response = self.client.post(
+            f'/api/modules/{module_id}/resources/',
+            {'file': SimpleUploadedFile('slides.PPTX', b'pptx-bytes')},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        path = response.json()['path']
+        self.assertRegex(path, rf'^{course_id}/{module_id}/[0-9a-f]{{32}}\.pptx$')
+        self.assertEqual(response.json()['signed_url'], 'https://example.test/signed')
+        self.assertEqual(response.json()['expires_in'], 3600)
+        client.storage.from_.return_value.upload.assert_called_once()
+        require_course_staff.assert_called_once()
+
+    @patch('lms_api.workflow_views._require_enrollment')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_resource_signed_url_requires_path_for_the_requested_module(
+        self,
+        authenticated_user,
+        course_for_module,
+        require_enrollment,
+    ):
+        module_id, course_id, other_course_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        client.storage.from_.return_value.create_signed_url.return_value = {
+            'signedURL': 'https://example.test/signed',
+            'signedUrl': 'https://example.test/signed',
+        }
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Student'},
+        )
+        course_for_module.return_value = course_id
+
+        response = self.client.post(
+            f'/api/modules/{module_id}/resources/signed-url/',
+            data={
+                'path': f'{other_course_id}/{module_id}/{"a" * 32}.pdf',
+            },
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        require_enrollment.assert_called_once()
+        client.storage.from_.assert_not_called()
+
+    @patch('lms_api.workflow_views._require_enrollment')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_enrolled_student_can_get_module_resource_signed_url(
+        self,
+        authenticated_user,
+        course_for_module,
+        require_enrollment,
+    ):
+        module_id, course_id = str(uuid4()), str(uuid4())
+        path = f'{course_id}/{module_id}/{"b" * 32}.pdf'
+        client = MagicMock()
+        client.storage.from_.return_value.create_signed_url.return_value = {
+            'signedURL': 'https://example.test/signed',
+            'signedUrl': 'https://example.test/signed',
+        }
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Student'},
+        )
+        course_for_module.return_value = course_id
+
+        response = self.client.post(
+            f'/api/modules/{module_id}/resources/signed-url/',
+            data={'path': path},
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {'signed_url': 'https://example.test/signed', 'expires_in': 3600},
+        )
+        require_enrollment.assert_called_once()
+        client.storage.from_.return_value.create_signed_url.assert_called_once_with(
+            path,
+            3600,
+        )
+
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_course_staff_thumbnail_upload_updates_course(
+        self,
+        authenticated_user,
+        require_course_staff,
+    ):
+        course_id = str(uuid4())
+        thumbnail_url = (
+            'https://example.supabase.co/storage/v1/object/public/'
+            'Course_Thumbnails/thumbnail.png'
+        )
+        course = {
+            'id': course_id,
+            'title': 'Python',
+            'thumbnail_url': thumbnail_url,
+        }
+        client = MagicMock()
+        bucket = client.storage.from_.return_value
+        bucket.get_public_url.return_value = thumbnail_url
+        client.table.return_value.update.return_value.eq.return_value.select.return_value.execute.return_value.data = [
+            course,
+        ]
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+
+        response = self.client.post(
+            f'/api/courses/{course_id}/thumbnail/',
+            {'file': SimpleUploadedFile('cover.png', b'image-bytes')},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'course': course})
+        bucket.upload.assert_called_once()
+        client.table.assert_called_once_with('course')
+        require_course_staff.assert_called_once()
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_student_cannot_create_course(self, get_client):
+        user_id = str(uuid4())
+        query = MagicMock()
+        query.select.return_value = query
+        query.eq.return_value = query
+        query.maybe_single.return_value = query
+        query.execute.return_value = SimpleNamespace(data={
+            'id': user_id,
+            'role': 'Student',
+        })
+        client = SimpleNamespace(
+            auth=SimpleNamespace(
+                get_user=MagicMock(return_value=SimpleNamespace(
+                    user=SimpleNamespace(id=user_id),
+                )),
+            ),
+            table=MagicMock(return_value=query),
+        )
+        get_client.return_value = client
+
+        response = self.client.post(
+            '/api/courses/',
+            data={'title': 'Intro', 'slug': 'intro'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {
+            'error': 'You do not have permission to perform this action.',
+        })
+
+    def test_health_does_not_require_supabase_configuration(self):
+        response = self.client.get('/api/health/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'status': 'ok'})
+
+    def test_unsupported_method_returns_json(self):
+        response = self.client.post('/api/health/')
+
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(response.json(), {'error': 'Method not allowed.'})
+        self.assertEqual(response.headers['Allow'], 'GET')
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_tutor_enrollment_list_is_limited_to_owned_courses(self, get_client):
+        user_id, course_id = str(uuid4()), str(uuid4())
+
+        def query(data):
+            result = MagicMock()
+            result.select.return_value = result
+            result.eq.return_value = result
+            result.in_.return_value = result
+            result.order.return_value = result
+            result.maybe_single.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data)
+            return result
+
+        profile_query = query({'id': user_id, 'role': 'Tutor'})
+        course_query = query([{'id': course_id}])
+        enrollment_rows = [{
+            'id': str(uuid4()),
+            'user_id': str(uuid4()),
+            'course_id': course_id,
+        }]
+        enrollment_query = query(enrollment_rows)
+        queries = {
+            'users': profile_query,
+            'course': course_query,
+            'enrollment': enrollment_query,
+        }
+        client = MagicMock()
+        client.auth.get_user.return_value = SimpleNamespace(
+            user=SimpleNamespace(id=user_id),
+        )
+        client.table.side_effect = lambda table_name: queries[table_name]
+        get_client.return_value = client
+
+        response = self.client.get(
+            '/api/enrollments/',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'results': enrollment_rows})
+        course_query.eq.assert_called_once_with('instructor_id', user_id)
+        enrollment_query.in_.assert_called_once_with('course_id', [course_id])
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_tutor_students_returns_student_enrollment_fields(self, authenticated_user):
+        student_id, course_id = str(uuid4()), str(uuid4())
+        rows = [{
+            'id': str(uuid4()),
+            'user_id': student_id,
+            'course_id': course_id,
+            'created_at': '2026-11-29T04:00:00+00:00',
+            'avatar': 'https://example.test/student.png',
+            'first_name': 'Amina',
+            'second_name': 'Khan',
+            'email': 'amina@example.test',
+            'course_title': 'Networking Basics',
+            'progress': 50,
+        }]
+        client = MagicMock()
+        client.rpc.return_value.range.return_value.execute.return_value.data = rows
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
+
+        response = self.client.get('/api/tutor/students/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'results': rows})
+        client.rpc.assert_called_once_with('get_tutor_student_enrollments')
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_tutor_students_rejects_student_role(self, authenticated_user):
+        client = MagicMock()
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Student'})
+
+        response = self.client.get('/api/tutor/students/')
+
+        self.assertEqual(response.status_code, 403)
+        client.rpc.assert_not_called()
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_enrollment_uses_authenticated_profile_id(self, get_client):
+        user_id = str(uuid4())
+        course_id = str(uuid4())
+
+        def query(data):
+            result = MagicMock()
+            result.select.return_value = result
+            result.eq.return_value = result
+            result.maybe_single.return_value = result
+            result.insert.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data)
+            return result
+
+        profile_query = query({'id': user_id, 'role': 'Student'})
+        course_query = query({'id': course_id})
+        existing_enrollment_query = query(None)
+        existing_enrollment_query.execute.return_value = None
+        insert_enrollment_query = query([{'id': str(uuid4()), 'user_id': user_id}])
+        enrollment_queries = [existing_enrollment_query, insert_enrollment_query]
+        queries = {
+            'users': [profile_query],
+            'course': [course_query],
+            'enrollment': enrollment_queries,
+        }
+        client = MagicMock()
+        client.auth.get_user.return_value = SimpleNamespace(
+            user=SimpleNamespace(id=user_id),
+        )
+        client.table.side_effect = lambda table_name: queries[table_name].pop(0)
+        get_client.return_value = client
+
+        response = self.client.post(
+            '/api/enrollments/',
+            data={'course_id': course_id},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        created_enrollment = insert_enrollment_query.insert.call_args.args[0]
+        self.assertEqual(created_enrollment['user_id'], user_id)
+        self.assertEqual(created_enrollment['course_id'], course_id)
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_student_analytics_aggregates_only_the_callers_records(self, authenticated_user):
+        user_id, course_id = str(uuid4()), str(uuid4())
+        module_id, lesson_a, lesson_b = str(uuid4()), str(uuid4()), str(uuid4())
+        tables = {
+            'enrollment': [{
+                'id': str(uuid4()), 'user_id': user_id, 'course_id': course_id,
+                'created_at': '2026-11-25T10:00:00+00:00',
+            }],
+            'course': [{'id': course_id, 'title': 'Python', 'slug': 'python'}],
+            'module': [{'id': module_id, 'course_id': course_id}],
+            'lesson': [
+                {'id': lesson_a, 'module_id': module_id},
+                {'id': lesson_b, 'module_id': module_id},
+            ],
+            'lesson_progress': [{
+                'user_id': user_id,
+                'lesson_id': lesson_a, 'completed_at': '2026-11-25T10:00:00+00:00',
+            }],
+            'quiz_table': [{
+                'user_id': user_id,
+                'id': str(uuid4()), 'score': 1, 'is_passed': True,
+                'total_qns': 2, 'taken_at': '2026-11-25T10:00:00+00:00',
+            }],
+            'xp_events': [{'user_id': user_id, 'points': 5}],
+            'certificate': [{
+                'user_id': user_id,
+                'id': str(uuid4()), 'course_id': course_id,
+                'issued_at': '2026-11-25T10:00:00+00:00',
+            }],
+        }
+        client = SimpleNamespace(table=lambda table: FakePostgrestQuery(tables[table]))
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+
+        response = self.client.get('/api/analytics/student/')
+
+        self.assertEqual(response.status_code, 200)
+        analytics = response.json()['analytics']
+        self.assertEqual(analytics['courses_enrolled'], 1)
+        self.assertEqual(analytics['course_progress'][0]['completion_percent'], 50)
+        self.assertEqual(analytics['quiz_accuracy_percent'], 50)
+        self.assertEqual(analytics['xp_total'], 5)
+        self.assertEqual(len(analytics['certificates']), 1)
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_tutor_analytics_reports_assigned_course_completion(self, authenticated_user):
+        tutor_id, student_id, course_id = str(uuid4()), str(uuid4()), str(uuid4())
+        module_id, lesson_a, lesson_b = str(uuid4()), str(uuid4()), str(uuid4())
+        tables = {
+            'course': [{
+                'id': course_id, 'title': 'Python', 'slug': 'python',
+                'instructor_id': tutor_id, 'status': 'Published',
+            }],
+            'module': [{'id': module_id, 'course_id': course_id}],
+            'lesson': [
+                {'id': lesson_a, 'module_id': module_id},
+                {'id': lesson_b, 'module_id': module_id},
+            ],
+            'lesson_progress': [{
+                'user_id': student_id,
+                'lesson_id': lesson_a,
+                'completed_at': '2026-11-25T10:00:00+00:00',
+            }],
+            'enrollment': [{'user_id': student_id, 'course_id': course_id}],
+        }
+        client = SimpleNamespace(table=lambda table: FakePostgrestQuery(tables[table]))
+        authenticated_user.return_value = (client, {'id': tutor_id, 'role': 'Tutor'})
+
+        response = self.client.get('/api/analytics/tutor/')
+
+        self.assertEqual(response.status_code, 200)
+        analytics = response.json()['analytics']
+        self.assertEqual(analytics['courses_managed'], 1)
+        self.assertEqual(analytics['students_enrolled'], 1)
+        self.assertEqual(analytics['course_metrics'][0]['students_completed'], 0)
+        self.assertEqual(analytics['course_metrics'][0]['average_progress_percent'], 50)
+
+    @patch('lms_api.workflow_views._require_enrollment')
+    @patch('lms_api.workflow_views._course_for_quiz')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_quiz_attempt_does_not_accept_client_selected_pass_mark(
+        self,
+        authenticated_user,
+        course_for_quiz,
+        require_enrollment,
+    ):
+        user_id, quiz_id, question_id = str(uuid4()), str(uuid4()), str(uuid4())
+        attempt = {'id': str(uuid4()), 'score': 1, 'total_qns': 2, 'is_passed': True}
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = attempt
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+        course_for_quiz.return_value = (str(uuid4()), str(uuid4()))
+
+        response = self.client.post(
+            f'/api/quizzes/{quiz_id}/attempts/',
+            data={'answers': {question_id: 'A'}, 'pass_percent': 0},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        client.rpc.assert_not_called()
+        require_enrollment.assert_called_once()
+
+    @patch('lms_api.workflow_views.get_supabase_client')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_lesson_completion_uses_database_workflow(self, authenticated_user, get_client):
+        lesson_id = str(uuid4())
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = {
+            'id': str(uuid4()),
+            'lesson_id': lesson_id,
+            'completed_at': '2026-11-25T10:00:00+00:00',
+        }
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Student'})
+        get_client.return_value = client
+
+        response = self.client.post(
+            f'/api/lessons/{lesson_id}/complete/',
+            data={},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        client.rpc.assert_called_once_with('complete_lms_lesson', {'p_lesson_id': lesson_id})

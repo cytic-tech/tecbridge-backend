@@ -1,0 +1,660 @@
+{% load static %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Techbridge LMS API reference">
+  <title>Techbridge LMS API | Reference</title>
+  <link rel="stylesheet" href="{% static 'lms_api/api_docs.css' %}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark">&gt;</span>
+      <span>techbridge<span class="brand-accent">_api</span></span>
+    </a>
+    <label class="topbar-search">
+      <span aria-hidden="true">⌕</span>
+      <input id="docsSearch" type="search" placeholder="Search endpoints and fields…" aria-label="Search API documentation">
+      <kbd>/</kbd>
+    </label>
+    <div class="topbar-meta">
+      <span class="topbar-pill">Bearer token</span>
+      <span class="topbar-pill topbar-version">LMS API</span>
+    </div>
+    <button class="mobile-nav-toggle" id="mobileNavToggle" type="button" aria-expanded="false" aria-controls="sidebar">
+      <span aria-hidden="true">☰</span> Resources
+    </button>
+  </header>
+
+  <div class="api-container">
+    <div class="api-layout">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-label">GETTING STARTED</div>
+        <nav aria-label="Documentation sections">
+          <a href="#overview">Overview</a>
+          <a href="#quickstart">Quick start</a>
+          <a href="#authentication">Authentication & roles</a>
+          <a href="#errors">Error responses</a>
+        </nav>
+        <div class="sidebar-label">API REFERENCE</div>
+        <nav aria-label="API reference">
+          <a href="#health">Health check</a>
+          <a href="#courses">Courses</a>
+          <a href="#profile">Profile & uploads</a>
+          <a href="#enrollments">Enrollments</a>
+          <a href="#learning-workflows">Learning workflows</a>
+          <a href="#tutor-students"><span class="method-dot"></span> Tutor students</a>
+          <a href="#analytics">Analytics</a>
+        </nav>
+        <div class="sidebar-label">REFERENCE</div>
+        <nav aria-label="Additional reference">
+          <a href="#testing">Try the API</a>
+          <a href="#scope">Current scope</a>
+        </nav>
+        <div class="sidebar-note"><span class="status-dot"></span> Supabase-backed API</div>
+      </aside>
+
+      <main class="content">
+
+      <section class="hero" id="overview">
+        <div class="eyebrow">TECHBRIDGE · BACKEND</div>
+        <h1>Learning Management<br>System API</h1>
+        <p class="hero-copy">
+          A role-aware LMS API for course content, learning progress,
+          assessments, community features, and analytics, backed by Supabase.
+        </p>
+        <div class="hero-meta">
+          <span class="pill pill-green"><span class="status-dot"></span> Development</span>
+          <span class="pill">JSON</span>
+          <span class="pill">Supabase Auth + PostgREST</span>
+        </div>
+        <div class="base-url">
+          <span>BASE URL</span>
+          <code>http://127.0.0.1:8000/api</code>
+        </div>
+      </section>
+
+      <section class="callout" id="quickstart">
+        <div class="callout-icon">i</div>
+        <div>
+          <h2>Start the API</h2>
+          <p>Apply the SQL migrations in <code>supabase/migrations/</code> in filename order, then run <code>run_api.bat</code>. Migrations create the API schema, access policies, and an empty forum for each existing and newly created course. The local server starts at <code>http://127.0.0.1:8000</code>.</p>
+          <p class="muted">The batch file loads <code>.env</code>. Confirm <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> point to the same project used by the frontend.</p>
+        </div>
+      </section>
+
+      <section class="section" id="authentication">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">ACCESS CONTROL</div>
+            <h2>Authentication & roles</h2>
+          </div>
+          <span class="section-number">01</span>
+        </div>
+        <p>Sign in or sign up with Supabase Auth. Send the resulting access token on authenticated requests. The API validates the token and forwards it to PostgREST so Supabase Row Level Security remains active.</p>
+        <div class="code-block">
+          <div class="code-title">HTTP HEADER</div>
+          <pre><code>Authorization: Bearer &lt;SUPABASE_ACCESS_TOKEN&gt;</code></pre>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Role</th><th>Allowed actions</th></tr></thead>
+            <tbody>
+              <tr><td><span class="role role-public">Anonymous</span></td><td>Health check, published courses and learning-content browsing.</td></tr>
+              <tr><td><span class="role role-student">Student</span></td><td>Own profile, enrollments, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses.</td></tr>
+              <tr><td><span class="role role-tutor">Tutor</span></td><td>Manage assigned course content, assessments, submissions, forums, certificates, and course analytics.</td></tr>
+              <tr><td><span class="role role-admin">Admin</span></td><td>Manage all courses and categories, content, assessments, submissions, forums, certificates, and tutor analytics.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note"><strong>Account safety:</strong> New Auth users receive the <code>Student</code> role through the database trigger. Assigning Tutor/Admin roles requires a trusted administrator. Passwords are managed only by Supabase Auth; never use the service-role key in the API client.</p>
+        <p class="note"><strong>Email confirmation:</strong> Students must create an account through Supabase Auth; a profile row alone cannot log in. With confirmation enabled, they must follow the signup email link before signing in. Set the Supabase site URL and allowed callback URLs to the frontend, configure a verified sender/SMTP provider for production, and have the frontend show a check-your-email state with a retry option that reports errors.</p>
+        <h3>Student sign-up and sign-in</h3>
+        <p>Use the Supabase client SDK for identity flows. The redirect URL must be allowlisted in Supabase Auth. With email confirmation enabled, sign-up can return without a session; show a check-your-email message instead of navigating to authenticated pages.</p>
+        <div class="code-block">
+          <div class="code-title">SUPABASE JS · SIGN-UP</div>
+          <pre><code>const redirectTo = `${window.location.origin}/auth/callback`;
+const { data, error } = await supabase.auth.signUp({
+  email,
+  password,
+  options: {
+    data: { first_name, second_name },
+    emailRedirectTo: redirectTo,
+  },
+});
+if (error) throw error;
+if (!data.session) {
+  // Show “check your email”.
+}</code></pre>
+        </div>
+        <div class="code-block">
+          <div class="code-title">SUPABASE JS · SIGN-IN, RESEND, PASSWORD RECOVERY</div>
+          <pre><code>const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+if (error) throw error;
+const accessToken = data.session.access_token;
+
+const resend = await supabase.auth.resend({
+  type: 'signup',
+  email,
+  options: { emailRedirectTo: redirectTo },
+});
+if (resend.error) throw resend.error;
+
+const recovery = await supabase.auth.resetPasswordForEmail(email, {
+  redirectTo: `${window.location.origin}/auth/reset-password`,
+});
+if (recovery.error) throw recovery.error;
+
+const updated = await supabase.auth.updateUser({ password: newPassword });
+if (updated.error) throw updated.error;
+const signedOut = await supabase.auth.signOut();
+if (signedOut.error) throw signedOut.error;</code></pre>
+        </div>
+        <p class="note"><strong>Login troubleshooting:</strong> A Supabase password-grant <code>400 Invalid login credentials</code> is not a Django API error. Confirm the email has signed up in this same Supabase project, has completed email confirmation, and the password is correct. Keep Supabase URL/anon key in public frontend configuration; never use the service-role key.</p>
+        <p class="note"><strong>Browser requests:</strong> This Django project does not configure CORS. A frontend on a different origin needs a same-origin/dev proxy or an explicit backend CORS allowlist. Supabase Auth requests go directly to Supabase and are separate from Django CORS.</p>
+      </section>
+
+      <section class="section" id="health">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">SERVICE</div>
+            <h2>Health check</h2>
+          </div>
+          <span class="section-number">02</span>
+        </div>
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/health/</code><span class="auth-badge">Public</span></div>
+          <p>Confirms the Django process is responding. It does not check the Supabase connection.</p>
+          <div class="code-block">
+            <div class="code-title">200 · APPLICATION/JSON</div>
+            <pre><code>{
+  "status": "ok"
+}</code></pre>
+          </div>
+        </article>
+      </section>
+
+      <section class="section" id="courses">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">COURSE CATALOG</div>
+            <h2>Courses</h2>
+          </div>
+          <span class="section-number">03</span>
+        </div>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/</code><span class="auth-badge">Public</span></div>
+          <p>Lists at most 50 published courses, newest first. Draft and cancelled courses are excluded.</p>
+          <div class="code-block">
+            <div class="code-title">200 · RESPONSE</div>
+            <pre><code>{
+  "results": [
+    {
+      "id": "5b44c52f-8ca0-41bd-a13a-1198041d5099",
+      "title": "Introduction to Python",
+      "slug": "introduction-to-python",
+      "summary": "Learn the fundamentals.",
+      "description": "A beginner course.",
+      "level": "Fundamental",
+      "instructor_id": "bdc2048e-0890-4b79-9bf7-26d479f17450",
+      "status": "Published",
+      "category_id": null,
+      "price": 0,
+      "currency": null,
+      "created_at": "2026-11-25T10:00:00+00:00",
+      "updated_at": "2026-11-25T10:00:00+00:00"
+    }
+  ]
+}</code></pre>
+          </div>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/courses/</code><span class="auth-badge auth-required">Tutor or Admin</span></div>
+          <p>Creates a course. Tutors are assigned as the instructor automatically. Admins may optionally provide <code>instructor_id</code>.</p>
+          <h3>Request fields</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Field</th><th>Type</th><th>Requirement</th></tr></thead>
+              <tbody>
+                <tr><td><code>title</code></td><td>string</td><td>Required, non-empty.</td></tr>
+                <tr><td><code>slug</code></td><td>string</td><td>Required, unique.</td></tr>
+                <tr><td><code>summary</code></td><td>string</td><td>Required, non-empty.</td></tr>
+                <tr><td><code>description</code></td><td>string</td><td>Required, non-empty.</td></tr>
+                <tr><td><code>level</code></td><td>string</td><td><code>Fundamental</code>, <code>Intermediate</code>, or <code>Advanced</code>.</td></tr>
+                <tr><td><code>status</code></td><td>string</td><td>Optional; <code>Draft</code> by default. Values: Draft, Published, Cancelled.</td></tr>
+                <tr><td><code>category_id</code></td><td>UUID or null</td><td>Optional; must reference an existing category.</td></tr>
+                <tr><td><code>price</code></td><td>integer</td><td>Optional, non-negative; defaults to 0.</td></tr>
+                <tr><td><code>currency</code></td><td>string or null</td><td>Optional.</td></tr>
+                <tr><td><code>thumbnail_url</code></td><td>string or null</td><td>Optional public thumbnail URL; tutors can upload one after creating the course.</td></tr>
+                <tr><td><code>instructor_id</code></td><td>UUID</td><td>Admin only; defaults to the admin profile ID.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="code-block">
+            <div class="code-title">REQUEST · APPLICATION/JSON</div>
+            <pre><code>{
+  "title": "Introduction to Python",
+  "slug": "introduction-to-python",
+  "summary": "Learn the fundamentals.",
+  "description": "A beginner course covering core Python concepts.",
+  "level": "Fundamental",
+  "status": "Draft",
+  "price": 0,
+  "currency": "USD"
+}</code></pre>
+          </div>
+          <p class="response-line"><strong>201 Created</strong> returns <code>{"course": { ... }}</code>.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/{course_id}/</code><span class="auth-badge">Public / optional token</span></div>
+          <p>Returns a published course. Authenticated tutors can also read their own unpublished courses; admins can read unpublished courses. Inaccessible courses return 404.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"course": { ... }}</code>.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/{course_id}/instructor/</code><span class="auth-badge">Public</span></div>
+          <p>Returns <code>id</code>, <code>first_name</code>, <code>second_name</code>, <code>avatar</code>, <code>country</code>, <code>socials</code>, and <code>bio</code> for the instructor of a published course. Email and phone are not exposed; unpublished courses or courses without an instructor return 404.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"instructor": { ...public instructor fields... }}</code>.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-patch">PATCH</span><code>/api/courses/{course_id}/</code><span class="auth-badge auth-required">Tutor or Admin</span></div>
+          <p>Partially updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Send one or more editable course fields. Supplied title, slug, summary, and description values cannot be blank. The server updates <code>updated_at</code>.</p>
+          <div class="code-block">
+            <div class="code-title">REQUEST EXAMPLE</div>
+            <pre><code>{
+  "status": "Published",
+  "summary": "Updated course summary."
+}</code></pre>
+          </div>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"course": { ... }}</code>.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/courses/{course_id}/thumbnail/</code><span class="auth-badge auth-required">Assigned Tutor or Admin</span></div>
+          <p>Uploads a JPG/JPEG, PNG, or WebP image up to 5 MB to the public <code>Course_Thumbnails</code> bucket and updates the course's <code>thumbnail_url</code>.</p>
+          <p>Send <code>multipart/form-data</code> with the image in the <code>file</code> field.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"course": { ...updated course fields... }}</code>.</p>
+        </article>
+      </section>
+
+      <section class="section" id="profile">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">ACCOUNT</div>
+            <h2>Profile</h2>
+          </div>
+          <span class="section-number">04</span>
+        </div>
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/me/</code><span class="auth-badge auth-required">Authenticated</span></div>
+          <p>Returns the caller's own profile fields: <code>id</code>, <code>first_name</code>, <code>second_name</code>, <code>email</code>, <code>phone</code>, <code>country</code>, <code>socials</code>, <code>role</code>, <code>avatar</code>, and <code>bio</code>. Password hash and date of birth are not returned.</p>
+          <div class="code-block">
+            <div class="code-title">200 · RESPONSE</div>
+            <pre><code>{
+  "profile": {
+    "id": "bdc2048e-0890-4b79-9bf7-26d479f17450",
+    "first_name": "Amina",
+    "second_name": "Example",
+    "email": "amina@example.test",
+    "phone": null,
+    "country": null,
+    "socials": {},
+    "role": "Student",
+    "avatar": null,
+    "bio": ""
+  }
+}</code></pre>
+          </div>
+        </article>
+      </section>
+
+      <section class="section" id="enrollments">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">LEARNING</div>
+            <h2>Enrollments</h2>
+          </div>
+          <span class="section-number">05</span>
+        </div>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
+          <p>Lists the authenticated student's own enrollments, newest first.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"results": [ ... ]}</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
+          <p>Enrolls the caller in a published course. The user ID is derived from the verified profile; clients cannot enroll another user. Repeated enrollment returns 409.</p>
+          <div class="code-block">
+            <div class="code-title">REQUEST · APPLICATION/JSON</div>
+            <pre><code>{
+  "course_id": "5b44c52f-8ca0-41bd-a13a-1198041d5099"
+}</code></pre>
+          </div>
+          <p class="response-line"><strong>201 Created</strong> returns <code>{"enrollment": { ... }}</code>.</p>
+        </article>
+      </section>
+
+      <section class="section" id="learning-workflows">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">COURSE DELIVERY</div>
+            <h2>Learning workflows</h2>
+          </div>
+          <span class="section-number">06</span>
+        </div>
+        <p>Students must be enrolled to access a course's learning content. Tutors can change only courses assigned to them; Admins can manage any course. All content is protected by Supabase RLS as well as API role checks.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Route</th><th>Methods</th><th>Purpose</th></tr></thead>
+            <tbody>
+              <tr><td><code>/api/categories/</code><br><code>/api/categories/{id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Public category list; Admin manages categories.</td></tr>
+              <tr><td><code>/api/uploads/profile-image/</code></td><td>POST</td><td>Authenticated users upload their own public profile image.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/modules/</code><br><code>/api/modules/{module_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course modules; staff create, update, and remove.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/instructor/</code></td><td>GET</td><td>Public instructor display information for a published course; excludes email and phone.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/thumbnail/</code></td><td>POST</td><td>Assigned tutor or Admin uploads the public course thumbnail.</td></tr>
+              <tr><td><code>/api/modules/{module_id}/resources/</code><br><code>/api/modules/{module_id}/resources/signed-url/</code></td><td>POST<br>POST</td><td>Course staff upload private resources; enrolled students and course staff request temporary access URLs.</td></tr>
+              <tr><td><code>/api/modules/{module_id}/lessons/</code><br><code>/api/lessons/{lesson_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Lessons support Video, Audio, Text, Pdf, and PPT types, notes, content links, and XP value.</td></tr>
+              <tr><td><code>/api/lessons/{lesson_id}/complete/</code><br><code>/api/lesson-progress/</code></td><td>POST<br>GET</td><td>Students mark lessons complete and read their own progress. Repeated completion does not duplicate XP.</td></tr>
+              <tr><td><code>/api/lessons/{lesson_id}/quizzes/</code><br><code>/api/quizzes/{quiz_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course staff author quizzes; enrolled learners read them.</td></tr>
+              <tr><td><code>/api/quizzes/{quiz_id}/questions/</code><br><code>/api/questions/{question_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Question reads omit correct answers for students. Staff manage the questions.</td></tr>
+              <tr><td><code>/api/questions/{question_id}/options/</code></td><td>PUT</td><td>Staff set answer choices and the correct answer. The answer key is not directly selectable by client keys.</td></tr>
+              <tr><td><code>/api/quizzes/{quiz_id}/attempts/</code></td><td>GET, POST</td><td>Students submit answers and view their own attempts; course staff can view course attempts. Passing is 50%; quiz XP is awarded once on first pass.</td></tr>
+              <tr><td><code>/api/modules/{module_id}/assignments/</code><br><code>/api/assignments/{assignment_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course staff manage assignments; enrolled students can read them.</td></tr>
+              <tr><td><code>/api/assignments/{assignment_id}/submissions/</code><br><code>/api/assignment-submissions/{submission_id}/</code></td><td>GET, POST<br>PATCH</td><td>Students submit a previously uploaded Storage URL; staff review scores and XP transactionally.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/forum/</code><br><code>/api/forums/{forum_id}/discussions/</code></td><td>GET, POST<br>GET, POST</td><td>Every course has an automatically created forum. Discussions start empty; course participants may create them and contribute.</td></tr>
+              <tr><td><code>/api/discussions/{discussion_id}/posts/</code><br><code>/api/posts/{post_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Participants post and reply; authors or course staff can edit and delete.</td></tr>
+              <tr><td><code>/api/lessons/{lesson_id}/comments/</code><br><code>/api/comments/{comment_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Enrolled students comment on lessons; authors or course staff can moderate.</td></tr>
+              <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Tutors/Admins issue manually after every course lesson is complete.</td></tr>
+              <tr><td><code>/api/xp/</code></td><td>GET</td><td>Students see their own XP events and total points.</td></tr>
+              <tr><td><code>/api/tutor/students/</code></td><td>GET</td><td>Tutors list students enrolled in their courses; Admins can view all enrollments.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <article class="endpoint endpoint-card" id="tutor-students">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/tutor/students/</code><span class="auth-badge auth-required">Tutor or Admin</span></div>
+          <p>Returns one row per enrollment with student avatar, first and second names, email, course title, lesson completion progress (0–100), and enrollment timestamp. Tutors see enrollments only for courses assigned to them; Admins can see all enrollments. Requires a bearer access token.</p>
+          <div class="code-block">
+            <div class="code-title">200 · RESPONSE</div>
+            <pre><code>{
+  "results": [
+    {
+      "id": "ENROLLMENT_UUID",
+      "user_id": "STUDENT_UUID",
+      "course_id": "COURSE_UUID",
+      "created_at": "2026-11-29T04:00:00+00:00",
+      "avatar": "https://project.supabase.co/storage/v1/object/public/Profile_Images/...",
+      "first_name": "Amina",
+      "second_name": "Khan",
+      "email": "amina@example.test",
+      "course_title": "Networking Basics",
+      "progress": 50
+    }
+  ]
+}</code></pre>
+          </div>
+        </article>
+        <article class="endpoint endpoint-card" id="course-forum">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/{course_id}/forum/</code><span class="auth-badge">Course participant</span></div>
+          <p>Returns the course's forum. Apply <code>20261129073500_automatic_course_forums.sql</code> to create an empty forum for every existing course and automatically create one for each new course. Use <code>GET /api/forums/{forum_id}/discussions/</code> to list discussions; a new forum returns an empty <code>results</code> array until a participant creates a discussion.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"forum": {"id": "...", "course_id": "...", "created_at": "...", "updated_at": "..."}}</code>.</p>
+        </article>
+        <h3>Frontend request and response contract</h3>
+        <p>Send JSON objects with exact field names except file uploads, which use <code>multipart/form-data</code> with a <code>file</code> field. Unknown JSON fields are rejected. All authenticated Django calls use <code>Authorization: Bearer &lt;access_token&gt;</code>; API errors are <code>{"error":"message"}</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Operation</th><th>Request body</th><th>Success response</th></tr></thead>
+            <tbody>
+              <tr><td><code>POST /api/categories/</code> (Admin)</td><td><code>name</code>, <code>slug</code>; optional <code>description</code></td><td><code>{"category": record}</code></td></tr>
+              <tr><td><code>POST /api/uploads/profile-image/</code></td><td>Multipart <code>file</code>: JPG/JPEG, PNG, or WebP; maximum 5 MB</td><td><code>{"avatar": public_url, "path": object_path}</code>; updates caller's avatar</td></tr>
+              <tr><td><code>POST /api/courses/{id}/modules/</code> (course staff)</td><td><code>title</code>, <code>position</code>; optional <code>description</code></td><td><code>{"module": record}</code></td></tr>
+              <tr><td><code>GET /api/courses/{id}/instructor/</code></td><td>None; published course only</td><td><code>{"instructor": {id, first_name, second_name, avatar, country, socials}}</code></td></tr>
+              <tr><td><code>POST /api/courses/{id}/thumbnail/</code> (course staff)</td><td>Multipart <code>file</code>: JPG/JPEG, PNG, or WebP; maximum 5 MB</td><td>Updated <code>course</code> including <code>thumbnail_url</code></td></tr>
+              <tr><td><code>POST /api/modules/{id}/lessons/</code> (course staff)</td><td><code>title</code>, <code>position</code>, <code>type</code>; optional <code>notes</code> object, <code>content_url</code>, <code>xp_value</code></td><td><code>{"lesson": record}</code></td></tr>
+              <tr><td><code>POST /api/modules/{id}/resources/</code> (course staff)</td><td>Multipart <code>file</code>: PDF, PPT/PPTX, MP3, MP4, JPG/JPEG, PNG, or WebP; maximum 100 MB</td><td><code>{"path": object_path, "signed_url": temporary_url, "expires_in": 3600}</code></td></tr>
+              <tr><td><code>POST /api/modules/{id}/resources/signed-url/</code> (enrolled Student or course staff)</td><td><code>{"path": object_path}</code> from upload response</td><td><code>{"signed_url": temporary_url, "expires_in": 3600}</code></td></tr>
+              <tr><td><code>POST /api/lessons/{id}/complete/</code> (Student)</td><td>Empty body</td><td><code>{"progress": {id,user_id,lesson_id,completed_at}}</code></td></tr>
+              <tr><td><code>POST /api/lessons/{id}/quizzes/</code> (course staff)</td><td><code>objectives</code>; optional <code>xp_value</code></td><td><code>{"quiz": record}</code></td></tr>
+              <tr><td><code>POST /api/quizzes/{id}/questions/</code> (course staff)</td><td><code>question</code>, positive <code>question_no</code></td><td><code>{"question": {id,question,quizzes_id,question_no}}</code></td></tr>
+              <tr><td><code>GET /api/quizzes/{id}/questions/</code></td><td>None</td><td><code>results[]</code> has <code>id, question, question_no, answers, correct_answer</code>; answer key is null for learners.</td></tr>
+              <tr><td><code>PUT /api/questions/{id}/options/</code> (course staff)</td><td><code>answers</code> non-empty string array; <code>correct_answer</code> must be one of them</td><td><code>{"options": {id,question_id,answers}}</code></td></tr>
+              <tr><td><code>POST /api/quizzes/{id}/attempts/</code> (Student)</td><td><code>answers</code> object mapping question UUIDs to selected answer strings</td><td><code>{"attempt": {id,user_id,score,is_passed,quiz_id,taken_at,total_qns,created_at,updated_at}}</code></td></tr>
+              <tr><td><code>POST /api/modules/{id}/assignments/</code> (course staff)</td><td><code>questions</code>; optional non-negative <code>total_score</code> or null</td><td><code>{"assignment": {id,questions,module_id,total_score}}</code></td></tr>
+              <tr><td><code>POST /api/assignments/{id}/submissions/</code> (Student)</td><td><code>upload_url</code> required, max 2048 characters</td><td><code>submission</code>: <code>id, upload_url, user_id, module_id, xp_value, score, created_at, updated_at, assignment_id</code></td></tr>
+              <tr><td><code>PATCH /api/assignment-submissions/{id}/</code> (course staff)</td><td>At least one of non-negative <code>score</code> or <code>xp_value</code></td><td><code>submission</code> with the fields above</td></tr>
+              <tr><td><code>GET /api/courses/{id}/forum/</code></td><td>None; enrolled Student or course staff</td><td><code>{"forum": {id,course_id,created_at,updated_at}}</code>; forums are automatically created for courses</td></tr>
+              <tr><td><code>GET /api/tutor/students/</code> (Tutor or Admin)</td><td>None; bearer token required</td><td><code>results[]</code>: <code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code></td></tr>
+              <tr><td><code>POST /api/forums/{id}/discussions/</code> (participant)</td><td><code>title</code></td><td><code>discussion</code>: <code>id, title, forum_id, profile_image, created_at, updated_at, created_by</code></td></tr>
+              <tr><td><code>POST /api/discussions/{id}/posts/</code> (participant)</td><td><code>body</code>; optional <code>parent_id</code> in same discussion</td><td><code>post</code>: <code>id, discussion_id, user_id, body, parent_id, created_at</code></td></tr>
+              <tr><td><code>POST /api/lessons/{id}/comments/</code> (enrolled Student)</td><td><code>description</code>; optional <code>upload_url</code></td><td><code>comment</code>: <code>id, description, user_id, lesson_id, upload_url, created_at, updated_at</code></td></tr>
+              <tr><td><code>POST /api/certificates/</code> (course staff)</td><td><code>course_id</code>, <code>user_id</code></td><td><code>{"certificate": {id,course_id,user_id,issued_at}}</code></td></tr>
+              <tr><td><code>GET /api/xp/</code> (Student)</td><td>None</td><td><code>{"results": [...], "total_points": number}</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note"><strong>Update fields:</strong> Module: <code>title, description, position</code>; lesson: <code>title, position, type, notes, content_url, xp_value</code>; quiz: <code>objectives, xp_value</code>; question: <code>question, question_no</code>; assignment: <code>questions, total_score</code>; discussion: <code>title</code>; post: <code>body</code>; comment: <code>description, upload_url</code>. PATCH accepts one or more listed fields. Delete returns <code>{"deleted":true}</code>.</p>
+        <p class="note"><strong>Profile scope:</strong> <code>GET /api/me/</code> reads the caller profile. The profile-image upload route updates only the caller's avatar; other profile editing, account/role administration, and Django login/signup are not available through this API.</p>
+        <h3>Read models</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Resource</th><th>Fields returned</th></tr></thead>
+            <tbody>
+              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, outcomes, requirements, thumbnail_url, certificate, created_at, updated_at</code></td></tr>
+              <tr><td>Public course instructor</td><td><code>id, first_name, second_name, avatar, country, socials, bio</code> (no email or phone)</td></tr>
+              <tr><td>Tutor student enrollments</td><td><code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code>; scoped to tutor-owned courses, or all courses for Admin.</td></tr>
+              <tr><td><code>GET /api/me/</code></td><td><code>profile</code>: <code>id, first_name, second_name, email, phone, country, socials, role, avatar, bio</code></td></tr>
+              <tr><td>Enrollment</td><td><code>id, user_id, course_id, created_at, updated_at, completed_at</code></td></tr>
+              <tr><td>Tutor student enrollment</td><td><code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code>; progress is completed lessons as a percentage of the course lesson count.</td></tr>
+              <tr><td>Category</td><td><code>id, name, slug, description, created_at, updated_at</code></td></tr>
+              <tr><td>Module</td><td><code>id, title, description, position, course_id, created_at, updated_at</code></td></tr>
+              <tr><td>Lesson</td><td><code>id, title, position, type, notes, module_id, content_url, xp_value</code></td></tr>
+              <tr><td>Quiz / assignment</td><td>Quiz: <code>id, objectives, lesson_id, xp_value, created_at, updated_at</code>. Assignment: <code>id, questions, module_id, total_score</code>.</td></tr>
+              <tr><td>Quiz question</td><td><code>id, question, question_no, answers, correct_answer</code>; correct answer is null for learners.</td></tr>
+              <tr><td>Submission</td><td><code>id, upload_url, user_id, module_id, xp_value, score, created_at, updated_at, assignment_id</code></td></tr>
+              <tr><td>Forum discussion / post</td><td>Every course has a forum; new forums have no discussions. Discussion: <code>id, title, forum_id, profile_image, created_at, updated_at, created_by</code>. Post: <code>id, discussion_id, user_id, body, parent_id, created_at</code>.</td></tr>
+              <tr><td>Lesson comment</td><td><code>id, description, user_id, lesson_id, upload_url, created_at, updated_at</code></td></tr>
+              <tr><td>Student analytics</td><td><code>courses_enrolled, courses_completed, course_progress[], lessons_completed, quiz_attempts, quizzes_passed, quiz_accuracy_percent, xp_total, certificates[]</code></td></tr>
+              <tr><td>Tutor analytics</td><td><code>courses_managed, students_enrolled, course_metrics[]</code>; each metric has course data, enrollment/completion counts, and <code>average_progress_percent</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">List results use <code>{"results":[...]}</code> and detail resources use a named wrapper such as <code>{"lesson":{...}}</code>. Read limits are bounded, and the API has no query pagination contract; see the text reference for exact limits.</p>
+        <div class="code-block">
+          <div class="code-title">QUIZ ATTEMPT · APPLICATION/JSON</div>
+          <pre><code>{
+  "answers": {
+    "QUESTION_UUID": "Selected answer"
+  }
+}</code></pre>
+        </div>
+        <p class="note"><strong>Uploads:</strong> Profile images are public; course resources are private and accessed through short-lived signed URLs after course authorization. The API accepts file bytes but never exposes service-role credentials. Store a resource <code>path</code> in lesson <code>content_url</code> or notes, then request a fresh signed URL when displaying it. Lesson XP is granted once at completion; quiz XP is granted once on first pass. Certificates are manual, not automatic.</p>
+      </section>
+
+      <section class="section" id="analytics">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">LEARNING INSIGHTS</div>
+            <h2>Student & tutor analytics</h2>
+          </div>
+          <span class="section-number">07</span>
+        </div>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/student/</code><span class="auth-badge auth-required">Student</span></div>
+          <p>Returns only the caller's enrollment and completed-course counts, per-course lesson progress, quiz attempts/passes/accuracy, XP total, and certificates. Courses complete when all lessons are marked complete. Quiz accuracy is correct answers divided by total questions across attempts.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/tutor/</code><span class="auth-badge auth-required">Tutor or Admin</span></div>
+          <p>Tutors see their assigned courses; Admins see all courses. Per-course metrics include enrolled learners, learners who completed every lesson, and average lesson completion. Empty datasets return zeroes.</p>
+        </article>
+      </section>
+
+      <section class="section" id="errors">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">TROUBLESHOOTING</div>
+            <h2>Error responses</h2>
+          </div>
+          <span class="section-number">08</span>
+        </div>
+        <p>API errors use the JSON shape <code>{"error": "message"}</code>. A 405 response includes an <code>Allow</code> header.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td><code>400</code></td><td>Malformed JSON, unsupported fields, invalid UUID, or invalid field value.</td></tr>
+              <tr><td><code>401</code></td><td>Missing, invalid, or expired bearer token.</td></tr>
+              <tr><td><code>403</code></td><td>Profile missing or role is not permitted.</td></tr>
+              <tr><td><code>404</code></td><td>Resource is missing or inaccessible.</td></tr>
+              <tr><td><code>405</code></td><td>HTTP method is not supported on the route.</td></tr>
+              <tr><td><code>409</code></td><td>Duplicate record, unique-value conflict, or unmet prerequisite.</td></tr>
+              <tr><td><code>413</code></td><td>Uploaded file exceeds the configured size limit.</td></tr>
+              <tr><td><code>415</code></td><td>Uploaded file type is not supported.</td></tr>
+              <tr><td><code>502</code></td><td>Supabase/PostgREST request failed.</td></tr>
+              <tr><td><code>503</code></td><td>Supabase URL or anon key is not configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section" id="testing">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">SMOKE TESTS</div>
+            <h2>Try the API</h2>
+          </div>
+          <span class="section-number">09</span>
+        </div>
+        <p>With <code>run_api.bat</code> running, use PowerShell to check the local server and Supabase course query:</p>
+        <div class="code-block">
+          <div class="code-title">POWERSHELL</div>
+          <pre><code>Invoke-RestMethod http://127.0.0.1:8000/api/health/
+Invoke-RestMethod http://127.0.0.1:8000/api/courses/</code></pre>
+        </div>
+        <p>Sign in through Supabase Auth to get an access token, then try profile, progress, and analytics routes:</p>
+        <div class="code-block">
+          <div class="code-title">AUTHENTICATED REQUEST</div>
+          <pre><code>$headers = @{ Authorization = "Bearer YOUR_ACCESS_TOKEN" }
+Invoke-RestMethod http://127.0.0.1:8000/api/me/ -Headers $headers
+Invoke-RestMethod http://127.0.0.1:8000/api/enrollments/ -Headers $headers
+Invoke-RestMethod http://127.0.0.1:8000/api/lesson-progress/ -Headers $headers
+Invoke-RestMethod http://127.0.0.1:8000/api/analytics/student/ -Headers $headers</code></pre>
+        </div>
+        <p>To test enrollment, POST <code>{"course_id": "PUBLISHED_COURSE_UUID"}</code> to <code>/api/enrollments/</code> with the same bearer header and <code>Content-Type: application/json</code>.</p>
+      </section>
+
+      <section class="section scope-section" id="scope">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">ROADMAP</div>
+            <h2>Current scope</h2>
+          </div>
+          <span class="section-number">10</span>
+        </div>
+        <p>Course content, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, and role-scoped analytics are implemented. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
+      </section>
+
+      <footer class="api-footer">
+        <span><span class="status-dot"></span> Techbridge LMS API · Supabase-backed</span>
+        <a href="/">API index ↑</a>
+      </footer>
+      </main>
+      <aside class="toc" aria-label="On this page">
+        <div class="toc-title">ON THIS PAGE</div>
+        <nav class="toc-list">
+          <a href="#overview">Overview</a>
+          <a href="#authentication">Authentication</a>
+          <a href="#courses">Courses</a>
+          <a href="#profile">Profile</a>
+          <a href="#enrollments">Enrollments</a>
+          <a href="#learning-workflows">Learning workflows</a>
+          <a class="toc-sub" href="#tutor-students">Tutor students</a>
+          <a class="toc-sub" href="#course-forum">Course forums</a>
+          <a href="#analytics">Analytics</a>
+          <a href="#errors">Errors</a>
+          <a href="#testing">Try the API</a>
+        </nav>
+      </aside>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const sidebar = document.getElementById("sidebar");
+      const navToggle = document.getElementById("mobileNavToggle");
+      const search = document.getElementById("docsSearch");
+
+      document.querySelectorAll(".endpoint").forEach((card) => {
+        card.classList.add("endpoint-card");
+        const heading = card.querySelector(".endpoint-title");
+        if (!heading) return;
+        card.classList.add("expanded");
+        const body = document.createElement("div");
+        body.className = "endpoint-body";
+        while (heading.nextSibling) body.appendChild(heading.nextSibling);
+        card.appendChild(body);
+        heading.setAttribute("role", "button");
+        heading.setAttribute("tabindex", "0");
+        heading.setAttribute("aria-expanded", "true");
+        const toggle = () => {
+          card.classList.toggle("expanded");
+          heading.setAttribute("aria-expanded", String(card.classList.contains("expanded")));
+        };
+        heading.addEventListener("click", toggle);
+        heading.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggle();
+          }
+        });
+      });
+
+      if (window.matchMedia("(max-width: 700px)").matches) {
+        document.querySelectorAll(".endpoint-card").forEach((card) => {
+          card.classList.remove("expanded");
+          card.querySelector(".endpoint-title")?.setAttribute("aria-expanded", "false");
+        });
+      }
+
+      navToggle?.addEventListener("click", () => {
+        const isOpen = sidebar.classList.toggle("open");
+        navToggle.setAttribute("aria-expanded", String(isOpen));
+        navToggle.innerHTML = isOpen ? "× Close" : "☰ Resources";
+      });
+      sidebar?.querySelectorAll('a[href^="#"]').forEach((link) => {
+        link.addEventListener("click", () => {
+          sidebar.classList.remove("open");
+          navToggle?.setAttribute("aria-expanded", "false");
+          if (navToggle) navToggle.innerHTML = "☰ Resources";
+        });
+      });
+
+      search?.addEventListener("input", () => {
+        const query = search.value.trim().toLowerCase();
+        document.querySelectorAll(".endpoint-card").forEach((card) => {
+          card.hidden = Boolean(query) && !card.textContent.toLowerCase().includes(query);
+        });
+        document.querySelectorAll(".table-wrap tbody tr").forEach((row) => {
+          row.hidden = Boolean(query) && !row.textContent.toLowerCase().includes(query);
+        });
+        document.querySelectorAll(".section").forEach((section) => {
+          const cards = [...section.querySelectorAll(".endpoint-card")];
+          const rows = [...section.querySelectorAll(".table-wrap tbody tr")];
+          if (cards.length || rows.length) {
+            section.hidden = cards.every((card) => card.hidden) && rows.every((row) => row.hidden);
+          }
+        });
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "/" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+          event.preventDefault();
+          search?.focus();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
