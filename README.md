@@ -17,6 +17,8 @@ This repository is a Django WSGI app. Import it into Vercel with the project roo
 
 Before deploying, add these environment variables in the Vercel project settings for Production and Preview:
 
+Vercel imports Django settings during the build to discover the WSGI app, so `DJANGO_SECRET_KEY` must be configured before the first deployment—not only after it succeeds. Generate a private value locally with `python -c "import secrets; print(secrets.token_urlsafe(50))"` and paste it into Vercel Project Settings → Environment Variables. Do not commit the generated value or share it in chat.
+
 | Variable | Value |
 | --- | --- |
 | `DJANGO_SECRET_KEY` | A new, long, random secret; do not reuse the example value. |
