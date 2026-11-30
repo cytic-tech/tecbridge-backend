@@ -14,6 +14,7 @@ from .views import (
     COURSE_FIELDS,
     _authenticated_user,
     _json_body,
+    _parse_datetime,
     _require_role,
     _token,
     _uuid,
@@ -129,22 +130,31 @@ def _require_course_staff(client, profile: dict, course_id: str) -> dict:
 
 
 def _require_enrollment(client, profile: dict, course_id: str) -> dict:
-    enrollment = _get_one(
-        client,
-        'enrollment',
-        'id,user_id,course_id',
-        user_id=profile['id'],
-        course_id=course_id,
+    response = (
+        client.table('enrollment')
+        .select('id,user_id,course_id,completed_at,expires_at,attempt_number')
+        .eq('user_id', profile['id'])
+        .eq('course_id', course_id)
+        .order('attempt_number', desc=True)
+        .limit(1)
+        .maybe_single()
+        .execute()
     )
+    enrollment = response.data if response is not None else None
     if not enrollment:
         raise ApiProblem(403, 'Enrollment in this course is required.')
+    if (
+        not enrollment.get('completed_at')
+        and _parse_datetime(enrollment['expires_at'], 'enrollment expires_at') <= timezone.now()
+    ):
+        raise ApiProblem(403, 'This enrollment has expired. Start a new attempt to continue.')
     return enrollment
 
 
 def _authorize_course_read(client, request: HttpRequest, course_id: str) -> dict | None:
     if not request.headers.get('Authorization'):
         return None
-    _, profile = _authenticated_user(request)
+    client, profile = _authenticated_user(request)
     role = str(profile.get('role', '')).strip().lower()
     if role == 'student':
         _require_enrollment(client, profile, course_id)
@@ -623,6 +633,31 @@ def lesson_progress(request: HttpRequest):
         .limit(10000)
     )
     return JsonResponse({'results': _all_rows(query)})
+
+
+@api_errors
+@api_methods('PATCH')
+def enrollment_weekly_task_progress(
+    request: HttpRequest,
+    enrollment_id: str,
+    task_id: str,
+):
+    enrollment_id = _uuid(enrollment_id, 'enrollment_id')
+    task_id = _uuid(task_id, 'task_id')
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    payload = _json_body(request)
+    if set(payload) != {'completed'} or not isinstance(payload['completed'], bool):
+        raise ApiProblem(400, 'Provide only completed as a boolean.')
+    result = client.rpc(
+        'set_lms_weekly_task_progress',
+        {
+            'p_enrollment_id': enrollment_id,
+            'p_task_id': task_id,
+            'p_completed': payload['completed'],
+        },
+    ).execute().data
+    return JsonResponse({'task_progress': result})
 
 
 @api_errors
@@ -1264,10 +1299,15 @@ def student_analytics(request: HttpRequest):
     user_id = profile['id']
     enrollments = _all_rows(
         client.table('enrollment')
-        .select('id,course_id,created_at,completed_at')
+        .select('id,course_id,created_at,completed_at,attempt_number')
         .eq('user_id', user_id)
+        .order('attempt_number', desc=True)
         .limit(1000)
     )
+    latest_by_course = {}
+    for enrollment in enrollments:
+        latest_by_course.setdefault(enrollment['course_id'], enrollment)
+    enrollments = list(latest_by_course.values())
     course_ids = list({row['course_id'] for row in enrollments})
     courses = []
     modules = []
@@ -1403,10 +1443,18 @@ def tutor_analytics(request: HttpRequest):
                 )
         enrollments = _all_rows(
             client.table('enrollment')
-            .select('user_id,course_id')
+            .select('user_id,course_id,attempt_number')
             .in_('course_id', course_ids)
+            .order('attempt_number', desc=True)
             .limit(50000)
         )
+        latest_by_student_course = {}
+        for enrollment in enrollments:
+            latest_by_student_course.setdefault(
+                (enrollment['user_id'], enrollment['course_id']),
+                enrollment,
+            )
+        enrollments = list(latest_by_student_course.values())
     module_course = {row['id']: row['course_id'] for row in modules}
     lesson_course = {row['id']: module_course[row['module_id']] for row in lessons}
     completed = {

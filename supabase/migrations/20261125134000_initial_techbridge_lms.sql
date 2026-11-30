@@ -35,7 +35,7 @@ create table public.course (
     summary text not null,
     description text not null,
     level varchar(30) not null
-        check (level in ('Fundamental', 'Intermediate', 'Advanced')),
+        check (level in ('General', 'Fundamental', 'Intermediate', 'Advanced')),
     instructor_id uuid references public.users (id) on delete set null,
     status text not null default 'Draft'
         check (status in ('Draft', 'Published', 'Cancelled')),

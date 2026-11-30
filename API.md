@@ -4,7 +4,7 @@ Detailed reference for the Django API backed by Supabase. The visually styled ve
 
 ## 1. Start locally
 
-1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, and `20261127072000_course_instructor_bio.sql` adds the public instructor bio field.
+1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, `20261127072000_course_instructor_bio.sql` adds the public instructor bio field, `20261130001500_course_timetable_attempts.sql` adds course plans, enrollment attempts, deadlines, and task checklists, `20261130002000_course_ratings_and_general_level.sql` adds the General course level and enrolled-student star ratings, and `20261130002500_course_rating_notes.sql` enables optional public notes on ratings. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
 2. Double-click `run_api.bat`, or run it from Command Prompt. On first run it creates `.env` from `.env.example`. Check that `.env` has the correct `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
 3. The batch file checks the Django setup and starts the server at `http://127.0.0.1:8000`. It sets `DJANGO_DEBUG=true` for local development and creates a temporary Django secret if the example placeholder is unchanged.
 4. Open another terminal or an API client to send requests. Press Ctrl+C in the server window to stop it.
@@ -170,7 +170,7 @@ Returns process health. This endpoint does not test the Supabase connection.
 
 ### `GET /courses/`
 
-Lists up to 50 published courses, newest first. Draft and cancelled courses are not included.
+Lists up to 50 published courses, newest first. Draft and cancelled courses are not included. Each course includes `avg_rating` (0 when unrated) and `total_reviews`.
 
 **Authentication:** none.
 
@@ -191,6 +191,8 @@ Lists up to 50 published courses, newest first. Draft and cancelled courses are 
       "category_id": null,
       "price": 0,
       "currency": null,
+      "avg_rating": 0,
+      "total_reviews": 0,
       "outcomes": ["Understand the fundamentals."],
       "requirements": ["Basic computer skills."],
       "thumbnail_url": null,
@@ -217,7 +219,7 @@ Creates a course. The authenticated profile must have the `Tutor` or `Admin` rol
 | `slug` | string | Required; unique |
 | `summary` | string | Required; non-empty |
 | `description` | string | Required; non-empty |
-| `level` | string | `Fundamental`, `Intermediate`, or `Advanced` |
+| `level` | string | `General`, `Fundamental`, `Intermediate`, or `Advanced` |
 | `status` | string | Optional; `Draft`, `Published`, or `Cancelled`; defaults to `Draft` |
 | `category_id` | UUID or `null` | Optional; must reference an existing category |
 | `price` | integer | Optional; non-negative; defaults to `0` |
@@ -225,6 +227,8 @@ Creates a course. The authenticated profile must have the `Tutor` or `Admin` rol
 | `outcomes` | array of strings | Optional learning outcomes; defaults to `[]` |
 | `requirements` | array of strings | Optional course requirements; defaults to `[]` |
 | `thumbnail_url` | string or `null` | Optional public image URL; maximum 2048 characters. Tutors can upload one after creating the course. |
+| `timeframe_days` | integer | Optional; 1–3650 days, defaults to 30. Unfinished learners get one additional period of equal length. |
+| `weekly_plan` | array | Optional weekly plan; each item contains sequential `week_number`, non-empty `title` and `focus`, and `tasks` (each task has a unique UUID `id` and non-empty `title`). A task may also include `module_id`, or both `module_id` and `lesson_id`; references must belong to this course and the lesson must belong to the selected module. Set curriculum links using `PATCH` after creating the course and curriculum. |
 | `instructor_id` | UUID | Admin only; defaults to the admin's profile ID |
 
 **Example request:**
@@ -235,12 +239,26 @@ Creates a course. The authenticated profile must have the `Tutor` or `Admin` rol
   "slug": "introduction-to-python",
   "summary": "Learn the fundamentals.",
   "description": "A beginner course covering core Python concepts.",
-  "level": "Fundamental",
+  "level": "General",
   "status": "Draft",
   "price": 0,
   "currency": "USD",
   "outcomes": ["Understand the fundamentals."],
-  "requirements": ["Basic computer skills."]
+  "requirements": ["Basic computer skills."],
+  "timeframe_days": 90,
+  "weekly_plan": [
+    {
+      "week_number": 1,
+      "title": "Python foundations",
+      "focus": "Set up tools and learn core syntax",
+      "tasks": [
+        {
+          "id": "30f72f34-310d-4c73-b259-a3103676ca2c",
+          "title": "Install Python and run a first program"
+        }
+      ]
+    }
+  ]
 }
 ```
 
@@ -255,6 +273,35 @@ Returns one published course. An authenticated tutor can also read their own unp
 **Authentication:** optional.
 
 **Success `200`:** `{"course": { ...course fields... }}`.
+
+Course list and detail responses also include `avg_rating` (0 when unrated) and
+`total_reviews` (the number of student ratings). Course detail responses include
+`rating_notes`, containing anonymous notes on published courses.
+
+### `GET /courses/{course_id}/rating/`
+
+Returns the course's aggregate rating and the authenticated student's own rating
+and eligibility to submit one.
+
+**Authentication:** student.
+
+**Success `200`:** returns the aggregate, the caller's own rating/note, eligibility, and anonymous notes on published courses:
+`{"avg_rating": 4.5, "total_reviews": 2, "my_rating": 5, "my_note": "Helpful course.", "can_rate": true, "notes": [{"rating": 5, "note": "Helpful course.", "created_at": "..."}]}`.
+
+### `POST /courses/{course_id}/rating/`
+
+Creates or updates the authenticated student's single 1–5 star rating for the
+course. Only students with an unexpired enrollment or a completed enrollment can
+rate. An optional note of up to 1000 characters is displayed publicly without
+the student's identity.
+
+**Authentication:** enrolled student.
+
+**Request:** `{"rating": 5, "note": "Helpful course."}`. The `note` field may
+be omitted, empty, or `null`; omitting it during an update preserves the
+existing note, while an empty or `null` value clears it.
+
+**Success `200`:** returns the same rating summary as the GET endpoint.
 
 ### `GET /courses/{course_id}/instructor/`
 
@@ -320,6 +367,16 @@ Returns the caller's own profile. The response includes `id`, `first_name`, `sec
 
 Lists enrollments newest first. Students see their own enrollments; tutors see
 enrollments for courses assigned to them; admins can see all enrollments.
+Students receive only their latest attempt for each course, including `status`
+(`Active`, `Extension`, `Expired`, or `Completed`), `attempt_number`,
+`starts_at`, `timeframe_days`, `original_deadline_at`, `expires_at`,
+the released portion of the snapshotted `weekly_plan`, `weekly_plan_total_weeks`,
+and `completed_task_ids`. Week 1 is available on enrollment; one additional
+week unlocks every seven days from `starts_at`. Future weeks are omitted until
+they unlock, and tasks from locked weeks cannot be updated. Active unfinished
+enrollments follow changes to the course timeframe; completed and expired
+attempts retain their saved deadlines. An active enrollment with an empty plan
+snapshot is populated when the course plan is available.
 
 **Authentication:** student, tutor, or admin.
 
@@ -327,7 +384,7 @@ enrollments for courses assigned to them; admins can see all enrollments.
 
 ### `POST /enrollments/`
 
-Enrolls the authenticated student in a published course. The user ID is taken from the verified profile, not from the request body. Repeated enrollment is rejected.
+Enrolls the authenticated student in a published course. The user ID is taken from the verified profile, not from the request body. An active or completed enrollment is rejected; an unfinished expired attempt can be restarted as a new attempt.
 
 **Authentication:** student.
 
@@ -342,6 +399,19 @@ Enrolls the authenticated student in a published course. The user ID is taken fr
 No other request fields are accepted.
 
 **Success `201`:** `{"enrollment": { ...enrollment record... }}`.
+
+### `PATCH /enrollments/{enrollment_id}/tasks/{task_id}/`
+
+Marks one task in the enrollment's snapshotted weekly plan complete or
+incomplete. The task UUID must belong to that enrollment, and an expired
+attempt cannot be changed. Tasks linked to a module or lesson are completed
+automatically from lesson progress and cannot be manually changed.
+
+**Authentication:** the enrolled student.
+
+**Request:** `{"completed": true}` (or `false` to uncheck).
+
+**Success `200`:** `{"task_progress": {"enrollment_id": "...", "task_id": "...", "completed": true, "completed_at": "..."}}`.
 
 ## 5. Error responses
 
@@ -440,6 +510,7 @@ The routes below use bearer authentication unless marked public. Tutors can muta
 | `/categories/{category_id}/` | PATCH, DELETE | Admin only. |
 | `/courses/{course_id}/modules/` | GET, POST | Read for public published courses or enrolled students; course staff create modules. |
 | `/courses/{course_id}/instructor/` | GET | Public instructor display information for a published course; excludes email and phone. |
+| `/courses/{course_id}/rating/` | GET, POST | Get rating summary and submit/update a 1–5 star rating as an enrolled student. |
 | `/courses/{course_id}/thumbnail/` | POST | Assigned tutor or Admin uploads a public course thumbnail. |
 | `/modules/{module_id}/` | GET, PATCH, DELETE | Read by course participants; course staff manage. |
 | `/modules/{module_id}/resources/` | POST | Course staff upload files to the private `Resources` bucket. |
@@ -537,7 +608,7 @@ The endpoint limits are intentional: categories 100; course list 50; modules 100
 | `GET /courses/`, `GET /courses/{id}/` | `id`, `title`, `slug`, `summary`, `description`, `level`, `instructor_id`, `status`, `category_id`, `price`, `currency`, `outcomes`, `requirements`, `thumbnail_url`, `created_at`, `updated_at`; list wrapper is `results`, detail wrapper is `course` |
 | `GET /courses/{id}/instructor/` | `instructor`: `id`, `first_name`, `second_name`, `avatar`, `country`, `socials`, `bio`; email and phone are excluded |
 | `GET /me/` | `profile`: `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, `bio` |
-| `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `created_at`, `updated_at`, `completed_at` |
+| `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `status`, `starts_at`, `attempt_number`, `weekly_plan` (released weeks), `weekly_plan_total_weeks`, `completed_task_ids`, `original_deadline_at`, `expires_at` |
 | `GET /modules/{id}/`, module list | `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`; detail wrapper is `module` |
 | `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`; detail wrapper is `lesson` |
 | `GET /quizzes/{id}/`, quiz list | `id`, `objectives`, `lesson_id`, `xp_value`, `created_at`, `updated_at`; detail wrapper is `quiz` |

@@ -187,7 +187,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
 
         <article class="endpoint endpoint-card">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/</code><span class="auth-badge">Public</span></div>
-          <p>Lists at most 50 published courses, newest first. Draft and cancelled courses are excluded.</p>
+          <p>Lists at most 50 published courses, newest first. Draft and cancelled courses are excluded. Each course includes <code>avg_rating</code> (0 if unrated) and <code>total_reviews</code>.</p>
           <div class="code-block">
             <div class="code-title">200 · RESPONSE</div>
             <pre><code>{
@@ -204,6 +204,8 @@ if (signedOut.error) throw signedOut.error;</code></pre>
       "category_id": null,
       "price": 0,
       "currency": null,
+      "avg_rating": 0,
+      "total_reviews": 0,
       "created_at": "2026-11-25T10:00:00+00:00",
       "updated_at": "2026-11-25T10:00:00+00:00"
     }
@@ -224,12 +226,14 @@ if (signedOut.error) throw signedOut.error;</code></pre>
                 <tr><td><code>slug</code></td><td>string</td><td>Required, unique.</td></tr>
                 <tr><td><code>summary</code></td><td>string</td><td>Required, non-empty.</td></tr>
                 <tr><td><code>description</code></td><td>string</td><td>Required, non-empty.</td></tr>
-                <tr><td><code>level</code></td><td>string</td><td><code>Fundamental</code>, <code>Intermediate</code>, or <code>Advanced</code>.</td></tr>
+                <tr><td><code>level</code></td><td>string</td><td><code>General</code>, <code>Fundamental</code>, <code>Intermediate</code>, or <code>Advanced</code>.</td></tr>
                 <tr><td><code>status</code></td><td>string</td><td>Optional; <code>Draft</code> by default. Values: Draft, Published, Cancelled.</td></tr>
                 <tr><td><code>category_id</code></td><td>UUID or null</td><td>Optional; must reference an existing category.</td></tr>
                 <tr><td><code>price</code></td><td>integer</td><td>Optional, non-negative; defaults to 0.</td></tr>
                 <tr><td><code>currency</code></td><td>string or null</td><td>Optional.</td></tr>
                 <tr><td><code>thumbnail_url</code></td><td>string or null</td><td>Optional public thumbnail URL; tutors can upload one after creating the course.</td></tr>
+                <tr><td><code>timeframe_days</code></td><td>integer</td><td>Optional; 1–3650 days, defaults to 30. Unfinished learners get one equal-length extension.</td></tr>
+                <tr><td><code>weekly_plan</code></td><td>array</td><td>Optional sequential weeks with title, focus, and tasks; each task has a unique UUID and title. A task may include <code>module_id</code>, or both <code>module_id</code> and <code>lesson_id</code>. References must belong to this course, and the lesson must belong to its selected module. Set links using <code>PATCH</code> after creating the course and curriculum.</td></tr>
                 <tr><td><code>instructor_id</code></td><td>UUID</td><td>Admin only; defaults to the admin profile ID.</td></tr>
               </tbody>
             </table>
@@ -252,8 +256,18 @@ if (signedOut.error) throw signedOut.error;</code></pre>
 
         <article class="endpoint endpoint-card">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/{course_id}/</code><span class="auth-badge">Public / optional token</span></div>
-          <p>Returns a published course. Authenticated tutors can also read their own unpublished courses; admins can read unpublished courses. Inaccessible courses return 404.</p>
+          <p>Returns a published course. Authenticated tutors can also read their own unpublished courses; admins can read unpublished courses. Inaccessible courses return 404. Responses include <code>avg_rating</code>, <code>total_reviews</code>, and anonymous <code>rating_notes</code> for published courses.</p>
           <p class="response-line"><strong>200 OK</strong> returns <code>{"course": { ... }}</code>.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><span class="method method-post">POST</span><code>/api/courses/{course_id}/rating/</code><span class="auth-badge auth-required">Student</span></div>
+          <p>GET returns the aggregate star rating, the caller's rating and note, eligibility, and public notes on published courses (without author identities). POST creates or updates the caller's 1–5 star rating with an optional note up to 1000 characters. Omitting note during an update preserves it; empty or null clears it. Only enrolled students may rate.</p>
+          <div class="code-block">
+            <div class="code-title">POST REQUEST</div>
+            <pre><code>{"rating": 5, "note": "Helpful course."}</code></pre>
+          </div>
+          <p class="response-line"><strong>200 OK</strong> returns aggregate fields and <code>notes</code>, an array of anonymous <code>rating</code>, <code>note</code>, and <code>created_at</code> entries.</p>
         </article>
 
         <article class="endpoint endpoint-card">
@@ -324,12 +338,12 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         </div>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
-          <p>Lists the authenticated student's own enrollments, newest first.</p>
+          <p>Lists the latest attempt for each of the authenticated student's courses. Week 1 is available on enrollment, and one additional week unlocks every seven days from <code>starts_at</code>. Each result includes only released weeks in <code>weekly_plan</code>, <code>weekly_plan_total_weeks</code>, completed task IDs, timeframe, original deadline, expiry, attempt number, and status (<code>Active</code>, <code>Extension</code>, <code>Expired</code>, or <code>Completed</code>). Tasks in locked weeks cannot be updated. Active unfinished enrollments follow course timeframe changes; completed and expired attempts retain their saved deadlines. Empty active plan snapshots are populated when a course plan becomes available.</p>
           <p class="response-line"><strong>200 OK</strong> returns <code>{"results": [ ... ]}</code>.</p>
         </article>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
-          <p>Enrolls the caller in a published course. The user ID is derived from the verified profile; clients cannot enroll another user. Repeated enrollment returns 409.</p>
+          <p>Enrolls the caller in a published course. The user ID is derived from the verified profile; clients cannot enroll another user. Active and completed enrollments cannot be repeated. An unfinished expired attempt can be restarted with a new attempt number and fresh course progress.</p>
           <div class="code-block">
             <div class="code-title">REQUEST · APPLICATION/JSON</div>
             <pre><code>{
@@ -337,6 +351,15 @@ if (signedOut.error) throw signedOut.error;</code></pre>
 }</code></pre>
           </div>
           <p class="response-line"><strong>201 Created</strong> returns <code>{"enrollment": { ... }}</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-patch">PATCH</span><code>/api/enrollments/{enrollment_id}/tasks/{task_id}/</code><span class="auth-badge auth-required">Student</span></div>
+          <p>Checks or unchecks a manual task from the enrollment's saved weekly plan. Curriculum-linked tasks are checked automatically from lesson progress and cannot be changed manually. Expired attempts cannot be changed.</p>
+          <div class="code-block">
+            <div class="code-title">REQUEST · APPLICATION/JSON</div>
+            <pre><code>{"completed": true}</code></pre>
+          </div>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"task_progress": { ... }}</code>.</p>
         </article>
       </section>
 
@@ -357,6 +380,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/uploads/profile-image/</code></td><td>POST</td><td>Authenticated users upload their own public profile image.</td></tr>
               <tr><td><code>/api/courses/{course_id}/modules/</code><br><code>/api/modules/{module_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course modules; staff create, update, and remove.</td></tr>
               <tr><td><code>/api/courses/{course_id}/instructor/</code></td><td>GET</td><td>Public instructor display information for a published course; excludes email and phone.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/rating/</code></td><td>GET, POST</td><td>Get aggregates and submit/update a 1–5 star rating as an enrolled student.</td></tr>
               <tr><td><code>/api/courses/{course_id}/thumbnail/</code></td><td>POST</td><td>Assigned tutor or Admin uploads the public course thumbnail.</td></tr>
               <tr><td><code>/api/modules/{module_id}/resources/</code><br><code>/api/modules/{module_id}/resources/signed-url/</code></td><td>POST<br>POST</td><td>Course staff upload private resources; enrolled students and course staff request temporary access URLs.</td></tr>
               <tr><td><code>/api/modules/{module_id}/lessons/</code><br><code>/api/lessons/{lesson_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Lessons support Video, Audio, Text, Pdf, and PPT types, notes, content links, and XP value.</td></tr>
@@ -415,6 +439,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>POST /api/courses/{id}/modules/</code> (course staff)</td><td><code>title</code>, <code>position</code>; optional <code>description</code></td><td><code>{"module": record}</code></td></tr>
               <tr><td><code>GET /api/courses/{id}/instructor/</code></td><td>None; published course only</td><td><code>{"instructor": {id, first_name, second_name, avatar, country, socials}}</code></td></tr>
               <tr><td><code>POST /api/courses/{id}/thumbnail/</code> (course staff)</td><td>Multipart <code>file</code>: JPG/JPEG, PNG, or WebP; maximum 5 MB</td><td>Updated <code>course</code> including <code>thumbnail_url</code></td></tr>
+              <tr><td><code>PATCH /api/enrollments/{enrollment_id}/tasks/{task_id}/</code> (Student)</td><td><code>completed</code> boolean</td><td><code>{"task_progress": {enrollment_id, task_id, completed, completed_at}}</code></td></tr>
               <tr><td><code>POST /api/modules/{id}/lessons/</code> (course staff)</td><td><code>title</code>, <code>position</code>, <code>type</code>; optional <code>notes</code> object, <code>content_url</code>, <code>xp_value</code></td><td><code>{"lesson": record}</code></td></tr>
               <tr><td><code>POST /api/modules/{id}/resources/</code> (course staff)</td><td>Multipart <code>file</code>: PDF, PPT/PPTX, MP3, MP4, JPG/JPEG, PNG, or WebP; maximum 100 MB</td><td><code>{"path": object_path, "signed_url": temporary_url, "expires_in": 3600}</code></td></tr>
               <tr><td><code>POST /api/modules/{id}/resources/signed-url/</code> (enrolled Student or course staff)</td><td><code>{"path": object_path}</code> from upload response</td><td><code>{"signed_url": temporary_url, "expires_in": 3600}</code></td></tr>
@@ -444,7 +469,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
           <table>
             <thead><tr><th>Resource</th><th>Fields returned</th></tr></thead>
             <tbody>
-              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, outcomes, requirements, thumbnail_url, certificate, created_at, updated_at</code></td></tr>
+              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, outcomes, requirements, thumbnail_url, certificate, timeframe_days, weekly_plan, created_at, updated_at</code></td></tr>
               <tr><td>Public course instructor</td><td><code>id, first_name, second_name, avatar, country, socials, bio</code> (no email or phone)</td></tr>
               <tr><td>Tutor student enrollments</td><td><code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code>; scoped to tutor-owned courses, or all courses for Admin.</td></tr>
               <tr><td><code>GET /api/me/</code></td><td><code>profile</code>: <code>id, first_name, second_name, email, phone, country, socials, role, avatar, bio</code></td></tr>
@@ -555,7 +580,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/analytics/student/ -Headers $headers
           </div>
           <span class="section-number">10</span>
         </div>
-        <p>Course content, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, and role-scoped analytics are implemented. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
+        <p>Course content, weekly plans, enrollment deadlines and retakes, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, and role-scoped analytics are implemented. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
       </section>
 
       <footer class="api-footer">

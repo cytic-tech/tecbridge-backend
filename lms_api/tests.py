@@ -1,12 +1,21 @@
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client as DjangoClient, TestCase, override_settings
+from django.utils import timezone
 
 from .supabase_client import get_supabase_client
-from .views import ApiProblem, _validate_course_fields
+from .views import (
+    ApiProblem,
+    _is_course_rating_eligible,
+    _validate_course_fields,
+    _validate_course_rating,
+    _validate_course_rating_note,
+    _validate_weekly_plan_curriculum_references,
+)
 
 
 class FakePostgrestQuery:
@@ -57,6 +66,58 @@ class FakePostgrestQuery:
 
 
 class LmsApiTests(TestCase):
+    def test_general_course_level_is_accepted(self):
+        self.assertEqual(
+            _validate_course_fields({'level': 'General'}, {'level'}),
+            {'level': 'General'},
+        )
+
+        with self.assertRaises(ApiProblem) as error:
+            _validate_course_fields({'level': 'Expert'}, {'level'})
+
+        self.assertEqual(error.exception.status, 400)
+
+    def test_course_rating_accepts_only_integer_stars_from_one_to_five(self):
+        for rating in (1, 5):
+            with self.subTest(rating=rating):
+                self.assertEqual(_validate_course_rating(rating), rating)
+
+        for rating in (0, 6, 2.5, True, '5'):
+            with self.subTest(rating=rating):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_rating(rating)
+
+                self.assertEqual(error.exception.status, 400)
+
+    def test_rating_eligibility_allows_active_or_completed_enrollments(self):
+        now = timezone.now()
+        self.assertTrue(_is_course_rating_eligible([{
+            'expires_at': (now + timedelta(days=1)).isoformat(),
+            'completed_at': None,
+        }]))
+        self.assertTrue(_is_course_rating_eligible([{
+            'expires_at': (now - timedelta(days=1)).isoformat(),
+            'completed_at': now.isoformat(),
+        }]))
+        self.assertFalse(_is_course_rating_eligible([{
+            'expires_at': (now - timedelta(days=1)).isoformat(),
+            'completed_at': None,
+        }]))
+        self.assertFalse(_is_course_rating_eligible([]))
+
+    def test_optional_rating_note_is_trimmed_and_bounded(self):
+        self.assertIsNone(_validate_course_rating_note(None))
+        self.assertIsNone(_validate_course_rating_note('   '))
+        self.assertEqual(_validate_course_rating_note('  Helpful course.  '), 'Helpful course.')
+        self.assertEqual(_validate_course_rating_note('x' * 1000), 'x' * 1000)
+
+        for value in (42, 'x' * 1001):
+            with self.subTest(value_length=len(str(value))):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_rating_note(value)
+
+                self.assertEqual(error.exception.status, 400)
+
     def test_course_outcomes_and_requirements_must_be_text_lists(self):
         payload = {
             'outcomes': ['Build an application', 'Write tests'],
@@ -131,6 +192,140 @@ class LmsApiTests(TestCase):
             )
         self.assertEqual(error.exception.status, 400)
         self.assertEqual(error.exception.message, 'certificate must be a boolean.')
+
+    def test_course_timeframe_must_be_a_bounded_integer(self):
+        self.assertEqual(
+            _validate_course_fields(
+                {'timeframe_days': 90},
+                {'timeframe_days'},
+            ),
+            {'timeframe_days': 90},
+        )
+        for value in (0, 3651, 1.5, True, '30'):
+            with self.subTest(value=value):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_fields(
+                        {'timeframe_days': value},
+                        {'timeframe_days'},
+                    )
+                self.assertEqual(error.exception.status, 400)
+
+    def test_weekly_plan_requires_sequential_weeks_and_unique_task_ids(self):
+        first_task, second_task = str(uuid4()), str(uuid4())
+        plan = [{
+            'week_number': 1,
+            'title': 'Foundations',
+            'focus': 'Set up the environment',
+            'tasks': [{'id': first_task, 'title': 'Install tools'}],
+        }, {
+            'week_number': 2,
+            'title': 'Practice',
+            'focus': 'Build a small project',
+            'tasks': [{'id': second_task, 'title': 'Write a program'}],
+        }]
+        self.assertEqual(
+            _validate_course_fields({'weekly_plan': plan}, {'weekly_plan'}),
+            {'weekly_plan': plan},
+        )
+
+        invalid_plan = [
+            [{**plan[0], 'week_number': 2}],
+            [plan[0], {**plan[1], 'tasks': [{'id': first_task, 'title': 'Duplicate'}]}],
+        ]
+        for value in invalid_plan:
+            with self.subTest(value=value):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_fields({'weekly_plan': value}, {'weekly_plan'})
+                self.assertEqual(error.exception.status, 400)
+
+    def test_weekly_plan_curriculum_references_must_belong_to_course_and_module(self):
+        course_id, other_course_id = str(uuid4()), str(uuid4())
+        module_id, other_module_id, lesson_id = (
+            str(uuid4()), str(uuid4()), str(uuid4())
+        )
+        plan = [{
+            'week_number': 1,
+            'title': 'Foundations',
+            'focus': 'Start here',
+            'tasks': [{
+                'id': str(uuid4()),
+                'title': 'Complete the first lesson',
+                'module_id': module_id,
+                'lesson_id': lesson_id,
+            }],
+        }]
+
+        valid_client = MagicMock()
+        valid_client.table.side_effect = lambda table: FakePostgrestQuery({
+            'module': [{'id': module_id, 'course_id': course_id}],
+            'lesson': [{'id': lesson_id, 'module_id': module_id}],
+        }[table])
+        _validate_weekly_plan_curriculum_references(valid_client, course_id, plan)
+
+        invalid_references = (
+            (
+                {'module': [{'id': module_id, 'course_id': other_course_id}],
+                 'lesson': [{'id': lesson_id, 'module_id': module_id}]},
+                'module',
+            ),
+            (
+                {'module': [{'id': module_id, 'course_id': course_id}],
+                 'lesson': [{'id': lesson_id, 'module_id': other_module_id}]},
+                'lesson',
+            ),
+        )
+        for rows, invalid_reference in invalid_references:
+            with self.subTest(invalid_reference=invalid_reference):
+                client = MagicMock()
+                client.table.side_effect = lambda table, rows=rows: FakePostgrestQuery(
+                    rows[table]
+                )
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_weekly_plan_curriculum_references(client, course_id, plan)
+                self.assertEqual(error.exception.status, 400)
+
+    def test_weekly_plan_accepts_optional_module_and_lesson_references(self):
+        module_id, lesson_id = str(uuid4()), str(uuid4())
+        plan = [{
+            'week_number': 1,
+            'title': 'Foundations',
+            'focus': 'Start here',
+            'tasks': [
+                {'id': str(uuid4()), 'title': 'Study the module', 'module_id': module_id},
+                {
+                    'id': str(uuid4()),
+                    'title': 'Complete the first lesson',
+                    'module_id': module_id,
+                    'lesson_id': lesson_id,
+                },
+            ],
+        }]
+
+        validated = _validate_course_fields({'weekly_plan': plan}, {'weekly_plan'})
+        self.assertEqual(validated['weekly_plan'][0]['tasks'][0]['module_id'], module_id)
+        self.assertEqual(validated['weekly_plan'][0]['tasks'][1]['lesson_id'], lesson_id)
+
+    def test_weekly_plan_lesson_reference_requires_module_and_valid_uuid(self):
+        task = {
+            'id': str(uuid4()),
+            'title': 'Complete the lesson',
+            'lesson_id': str(uuid4()),
+        }
+        plan = [{
+            'week_number': 1,
+            'title': 'Foundations',
+            'focus': 'Start here',
+            'tasks': [task],
+        }]
+
+        with self.assertRaises(ApiProblem) as error:
+            _validate_course_fields({'weekly_plan': plan}, {'weekly_plan'})
+        self.assertIn('requires module_id', error.exception.message)
+
+        task['module_id'] = 'not-a-uuid'
+        with self.assertRaises(ApiProblem) as error:
+            _validate_course_fields({'weekly_plan': plan}, {'weekly_plan'})
+        self.assertEqual(error.exception.status, 400)
 
     def test_root_lists_api_and_documentation(self):
         response = self.client.get('/')
@@ -539,10 +734,20 @@ class LmsApiTests(TestCase):
 
         profile_query = query({'id': user_id, 'role': 'Tutor'})
         course_query = query([{'id': course_id}])
+        now = timezone.now()
         enrollment_rows = [{
             'id': str(uuid4()),
             'user_id': str(uuid4()),
             'course_id': course_id,
+            'created_at': now.isoformat(),
+            'updated_at': now.isoformat(),
+            'completed_at': None,
+            'attempt_number': 1,
+            'starts_at': now.isoformat(),
+            'timeframe_days': 30,
+            'weekly_plan_snapshot': [],
+            'expires_at': (now + timedelta(days=60)).isoformat(),
+            'progress_snapshot': [],
         }]
         enrollment_query = query(enrollment_rows)
         queries = {
@@ -563,9 +768,311 @@ class LmsApiTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {'results': enrollment_rows})
+        result = response.json()['results'][0]
+        self.assertEqual(result['id'], enrollment_rows[0]['id'])
+        self.assertEqual(result['status'], 'Active')
+        self.assertEqual(result['weekly_plan'], [])
+        self.assertEqual(result['completed_task_ids'], [])
         course_query.eq.assert_called_once_with('instructor_id', user_id)
         enrollment_query.in_.assert_called_once_with('course_id', [course_id])
+
+    @patch('lms_api.views._authenticated_user')
+    def test_student_enrollment_list_derives_deadline_status_and_task_checks(
+        self,
+        authenticated_user,
+    ):
+        user_id = str(uuid4())
+        now = timezone.now()
+        task_id = str(uuid4())
+
+        def query(data):
+            result = MagicMock()
+            result.select.return_value = result
+            result.eq.return_value = result
+            result.in_.return_value = result
+            result.order.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data)
+            return result
+
+        rows = [
+            {
+                'id': str(uuid4()),
+                'user_id': user_id,
+                'course_id': str(uuid4()),
+                'created_at': now.isoformat(),
+                'updated_at': now.isoformat(),
+                'completed_at': None,
+                'attempt_number': 1,
+                'starts_at': (now - timedelta(days=31)).isoformat(),
+                'timeframe_days': 30,
+                'weekly_plan_snapshot': [{
+                    'week_number': 1,
+                    'title': 'Week one',
+                    'focus': 'Focus',
+                    'tasks': [{'id': task_id, 'title': 'Complete task'}],
+                }],
+                'expires_at': (now + timedelta(days=29)).isoformat(),
+                'progress_snapshot': [],
+            },
+            {
+                'id': str(uuid4()),
+                'user_id': user_id,
+                'course_id': str(uuid4()),
+                'created_at': now.isoformat(),
+                'updated_at': now.isoformat(),
+                'completed_at': None,
+                'attempt_number': 1,
+                'starts_at': (now - timedelta(days=61)).isoformat(),
+                'timeframe_days': 30,
+                'weekly_plan_snapshot': [{
+                    'week_number': 1,
+                    'title': 'Week one',
+                    'focus': 'Focus',
+                    'tasks': [{'id': task_id, 'title': 'Complete task'}],
+                }],
+                'expires_at': (now - timedelta(days=1)).isoformat(),
+                'progress_snapshot': [],
+            },
+            {
+                'id': str(uuid4()),
+                'user_id': user_id,
+                'course_id': str(uuid4()),
+                'created_at': now.isoformat(),
+                'updated_at': now.isoformat(),
+                'completed_at': now.isoformat(),
+                'attempt_number': 1,
+                'starts_at': (now - timedelta(days=5)).isoformat(),
+                'timeframe_days': 30,
+                'weekly_plan_snapshot': [],
+                'expires_at': (now + timedelta(days=55)).isoformat(),
+                'progress_snapshot': [],
+            },
+        ]
+        enrollment_query = query(rows)
+        task_query = query([{
+            'enrollment_id': rows[0]['id'],
+            'task_id': task_id,
+        }])
+        client = MagicMock()
+        client.table.side_effect = lambda name: {
+            'enrollment': enrollment_query,
+            'enrollment_weekly_task_progress': task_query,
+        }[name]
+        authenticated_user.return_value = (
+            client,
+            {'id': user_id, 'role': 'Student'},
+        )
+
+        response = self.client.get('/api/enrollments/')
+
+        self.assertEqual(response.status_code, 200)
+        results = response.json()['results']
+        self.assertEqual(
+            [row['status'] for row in results],
+            ['Extension', 'Expired', 'Completed'],
+        )
+        self.assertEqual(results[0]['completed_task_ids'], [task_id])
+        self.assertEqual(results[0]['weekly_plan'][0]['tasks'][0]['id'], task_id)
+
+    @patch('lms_api.views._authenticated_user')
+    def test_student_enrollment_list_releases_weeks_from_enrollment_start(
+        self,
+        authenticated_user,
+    ):
+        user_id = str(uuid4())
+        now = timezone.now()
+        plan = [
+            {
+                'week_number': week_number,
+                'title': f'Week {week_number}',
+                'focus': 'Focus',
+                'tasks': [],
+            }
+            for week_number in range(1, 5)
+        ]
+
+        def enrollment_row(days_since_start):
+            return {
+                'id': str(uuid4()),
+                'user_id': user_id,
+                'course_id': str(uuid4()),
+                'created_at': now.isoformat(),
+                'updated_at': now.isoformat(),
+                'completed_at': None,
+                'attempt_number': 1,
+                'starts_at': (now - timedelta(days=days_since_start)).isoformat(),
+                'timeframe_days': 30,
+                'weekly_plan_snapshot': plan,
+                'expires_at': (now + timedelta(days=60 - days_since_start)).isoformat(),
+                'progress_snapshot': [],
+            }
+
+        def query(data):
+            result = MagicMock()
+            result.select.return_value = result
+            result.eq.return_value = result
+            result.in_.return_value = result
+            result.order.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data)
+            return result
+
+        enrollment_query = query([enrollment_row(8), enrollment_row(1)])
+        progress_query = query([])
+        client = MagicMock()
+        client.table.side_effect = lambda name: {
+            'enrollment': enrollment_query,
+            'enrollment_weekly_task_progress': progress_query,
+        }[name]
+        authenticated_user.return_value = (
+            client,
+            {'id': user_id, 'role': 'Student'},
+        )
+
+        response = self.client.get('/api/enrollments/')
+
+        self.assertEqual(response.status_code, 200)
+        enrollments = response.json()['results']
+        self.assertEqual(
+            [
+                [week['week_number'] for week in enrollment['weekly_plan']]
+                for enrollment in enrollments
+            ],
+            [[1, 2], [1]],
+        )
+        self.assertEqual(
+            [enrollment['weekly_plan_total_weeks'] for enrollment in enrollments],
+            [4, 4],
+        )
+        self.assertNotIn('weekly_plan_snapshot', enrollments[0])
+
+    @patch('lms_api.views._authenticated_user')
+    def test_curriculum_weekly_tasks_auto_complete_from_lesson_progress(
+        self,
+        authenticated_user,
+    ):
+        user_id, enrollment_id = str(uuid4()), str(uuid4())
+        module_one, module_two = str(uuid4()), str(uuid4())
+        lesson_one, lesson_two, lesson_three = (
+            str(uuid4()), str(uuid4()), str(uuid4())
+        )
+        lesson_task, module_task, incomplete_module_task, manual_task = (
+            str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+        )
+        now = timezone.now()
+
+        def query(data):
+            result = MagicMock()
+            result.select.return_value = result
+            result.eq.return_value = result
+            result.in_.return_value = result
+            result.order.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data)
+            return result
+
+        enrollment_query = query([{
+            'id': enrollment_id,
+            'user_id': user_id,
+            'course_id': str(uuid4()),
+            'created_at': now.isoformat(),
+            'updated_at': now.isoformat(),
+            'completed_at': None,
+            'attempt_number': 1,
+            'starts_at': now.isoformat(),
+            'timeframe_days': 14,
+            'weekly_plan_snapshot': [{
+                'week_number': 1,
+                'title': 'Week one',
+                'focus': 'Complete lessons',
+                'tasks': [
+                    {
+                        'id': lesson_task,
+                        'title': 'Complete lesson one',
+                        'module_id': module_one,
+                        'lesson_id': lesson_one,
+                    },
+                    {
+                        'id': module_task,
+                        'title': 'Complete module one',
+                        'module_id': module_one,
+                    },
+                    {
+                        'id': incomplete_module_task,
+                        'title': 'Complete module two',
+                        'module_id': module_two,
+                    },
+                    {'id': manual_task, 'title': 'Write a reflection'},
+                ],
+            }],
+            'expires_at': (now + timedelta(days=28)).isoformat(),
+            'progress_snapshot': [],
+        }])
+        task_progress_query = query([{
+            'enrollment_id': enrollment_id,
+            'task_id': incomplete_module_task,
+        }, {
+            'enrollment_id': enrollment_id,
+            'task_id': manual_task,
+        }])
+        lesson_query = query([
+            {'id': lesson_one, 'module_id': module_one},
+            {'id': lesson_two, 'module_id': module_one},
+            {'id': lesson_three, 'module_id': module_two},
+        ])
+        lesson_progress_query = query([
+            {'lesson_id': lesson_one, 'completed_at': now.isoformat()},
+            {'lesson_id': lesson_two, 'completed_at': now.isoformat()},
+            {'lesson_id': lesson_three, 'completed_at': None},
+        ])
+        client = MagicMock()
+        client.table.side_effect = lambda name: {
+            'enrollment': enrollment_query,
+            'enrollment_weekly_task_progress': task_progress_query,
+            'lesson': lesson_query,
+            'lesson_progress': lesson_progress_query,
+        }[name]
+        authenticated_user.return_value = (
+            client,
+            {'id': user_id, 'role': 'Student'},
+        )
+
+        response = self.client.get('/api/enrollments/')
+
+        self.assertEqual(response.status_code, 200)
+        completed_ids = set(response.json()['results'][0]['completed_task_ids'])
+        self.assertEqual(completed_ids, {lesson_task, module_task, manual_task})
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_student_can_toggle_a_weekly_plan_task(self, authenticated_user):
+        enrollment_id, task_id = str(uuid4()), str(uuid4())
+        result = {
+            'enrollment_id': enrollment_id,
+            'task_id': task_id,
+            'completed': True,
+            'completed_at': timezone.now().isoformat(),
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = result
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Student'},
+        )
+
+        response = self.client.patch(
+            f'/api/enrollments/{enrollment_id}/tasks/{task_id}/',
+            data={'completed': True},
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'task_progress': result})
+        client.rpc.assert_called_once_with(
+            'set_lms_weekly_task_progress',
+            {
+                'p_enrollment_id': enrollment_id,
+                'p_task_id': task_id,
+                'p_completed': True,
+            },
+        )
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_tutor_students_returns_student_enrollment_fields(self, authenticated_user):
@@ -617,21 +1124,20 @@ class LmsApiTests(TestCase):
             return result
 
         profile_query = query({'id': user_id, 'role': 'Student'})
-        course_query = query({'id': course_id})
-        existing_enrollment_query = query(None)
-        existing_enrollment_query.execute.return_value = None
-        insert_enrollment_query = query([{'id': str(uuid4()), 'user_id': user_id}])
-        enrollment_queries = [existing_enrollment_query, insert_enrollment_query]
         queries = {
             'users': [profile_query],
-            'course': [course_query],
-            'enrollment': enrollment_queries,
         }
         client = MagicMock()
         client.auth.get_user.return_value = SimpleNamespace(
             user=SimpleNamespace(id=user_id),
         )
         client.table.side_effect = lambda table_name: queries[table_name].pop(0)
+        client.rpc.return_value.execute.return_value.data = {
+            'id': str(uuid4()),
+            'user_id': user_id,
+            'course_id': course_id,
+            'attempt_number': 1,
+        }
         get_client.return_value = client
 
         response = self.client.post(
@@ -642,9 +1148,11 @@ class LmsApiTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 201)
-        created_enrollment = insert_enrollment_query.insert.call_args.args[0]
-        self.assertEqual(created_enrollment['user_id'], user_id)
-        self.assertEqual(created_enrollment['course_id'], course_id)
+        self.assertEqual(response.json()['enrollment']['user_id'], user_id)
+        client.rpc.assert_called_once_with(
+            'create_lms_enrollment',
+            {'p_course_id': course_id},
+        )
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_student_analytics_aggregates_only_the_callers_records(self, authenticated_user):

@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import datetime, timedelta
 from functools import wraps
 from json import JSONDecodeError
 from uuid import UUID, uuid4
@@ -18,16 +19,18 @@ logger = logging.getLogger(__name__)
 
 COURSE_FIELDS = (
     'id,title,slug,summary,description,level,instructor_id,status,'
-    'category_id,price,currency,outcomes,requirements,thumbnail_url,certificate,created_at,updated_at'
+    'category_id,price,currency,outcomes,requirements,thumbnail_url,certificate,'
+    'timeframe_days,weekly_plan,created_at,updated_at'
 )
 PROFILE_FIELDS = (
     'id,first_name,second_name,email,phone,country,socials,role,avatar,bio'
 )
 COURSE_STATUSES = {'Draft', 'Published', 'Cancelled'}
-COURSE_LEVELS = {'Fundamental', 'Intermediate', 'Advanced'}
+COURSE_LEVELS = {'General', 'Fundamental', 'Intermediate', 'Advanced'}
 TUTOR_COURSE_FIELDS = {
     'title', 'slug', 'summary', 'description', 'level', 'category_id',
     'price', 'currency', 'status', 'outcomes', 'requirements', 'thumbnail_url', 'certificate',
+    'timeframe_days', 'weekly_plan',
 }
 ADMIN_COURSE_FIELDS = TUTOR_COURSE_FIELDS | {'instructor_id'}
 
@@ -115,6 +118,7 @@ def api_root(request):
             {'method': 'POST', 'path': '/api/uploads/profile-image/'},
             {'method': 'GET, POST', 'path': '/api/courses/'},
             {'method': 'GET, PATCH', 'path': '/api/courses/{course_id}/'},
+            {'method': 'GET, POST', 'path': '/api/courses/{course_id}/rating/'},
             {'method': 'GET', 'path': '/api/courses/{course_id}/instructor/'},
             {'method': 'POST', 'path': '/api/courses/{course_id}/thumbnail/'},
             {'method': 'GET, POST', 'path': '/api/courses/{course_id}/modules/'},
@@ -149,6 +153,7 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/tutor/students/'},
             {'method': 'GET', 'path': '/api/me/'},
             {'method': 'GET, POST', 'path': '/api/enrollments/'},
+            {'method': 'PATCH', 'path': '/api/enrollments/{enrollment_id}/tasks/{task_id}/'},
         ],
     })
 
@@ -237,11 +242,19 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
     if payload.get('category_id') is not None and 'category_id' in payload:
         payload['category_id'] = _uuid(payload['category_id'], 'category_id')
     if 'level' in payload and payload['level'] not in COURSE_LEVELS:
-        raise ApiProblem(400, 'level must be Fundamental, Intermediate, or Advanced.')
+        raise ApiProblem(400, 'level must be General, Fundamental, Intermediate, or Advanced.')
     if 'status' in payload and payload['status'] not in COURSE_STATUSES:
         raise ApiProblem(400, 'status must be Draft, Published, or Cancelled.')
     if 'certificate' in payload and not isinstance(payload['certificate'], bool):
         raise ApiProblem(400, 'certificate must be a boolean.')
+    if 'timeframe_days' in payload and (
+        not isinstance(payload['timeframe_days'], int)
+        or isinstance(payload['timeframe_days'], bool)
+        or not 1 <= payload['timeframe_days'] <= 3650
+    ):
+        raise ApiProblem(400, 'timeframe_days must be an integer between 1 and 3650.')
+    if 'weekly_plan' in payload:
+        _validate_weekly_plan(payload['weekly_plan'])
     if 'instructor_id' in payload:
         payload['instructor_id'] = _uuid(payload['instructor_id'], 'instructor_id')
     if 'price' in payload and (
@@ -257,6 +270,116 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
         ):
             raise ApiProblem(400, f'{field} must be a list of strings.')
     return payload
+
+
+def _validate_course_rating(value) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 5:
+        raise ApiProblem(400, 'rating must be an integer from 1 to 5.')
+    return value
+
+
+def _validate_course_rating_note(value) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ApiProblem(400, 'note must be a string or null.')
+    if len(value) > 1000:
+        raise ApiProblem(400, 'note must be at most 1000 characters.')
+    return value.strip() or None
+
+
+def _validate_weekly_plan(value):
+    if not isinstance(value, list) or len(value) > 520:
+        raise ApiProblem(400, 'weekly_plan must be a list of at most 520 weeks.')
+    seen_task_ids = set()
+    for week_index, week in enumerate(value, start=1):
+        if not isinstance(week, dict) or set(week) != {
+            'week_number', 'title', 'focus', 'tasks',
+        }:
+            raise ApiProblem(
+                400,
+                'Each weekly_plan item must contain week_number, title, focus, and tasks.',
+            )
+        if (
+            not isinstance(week['week_number'], int)
+            or isinstance(week['week_number'], bool)
+            or week['week_number'] != week_index
+        ):
+            raise ApiProblem(400, 'weekly_plan week_number values must be sequential from 1.')
+        for field in ('title', 'focus'):
+            if not isinstance(week[field], str) or not week[field].strip():
+                raise ApiProblem(400, f'weekly_plan {field} must be a non-empty string.')
+        if not isinstance(week['tasks'], list) or len(week['tasks']) > 50:
+            raise ApiProblem(400, 'Each weekly_plan week must have a list of at most 50 tasks.')
+        for task in week['tasks']:
+            task_fields = {'id', 'title', 'module_id', 'lesson_id'}
+            if (
+                not isinstance(task, dict)
+                or not {'id', 'title'} <= set(task)
+                or set(task) - task_fields
+            ):
+                raise ApiProblem(
+                    400,
+                    'Each weekly_plan task must contain id and title, with optional module_id and lesson_id.',
+                )
+            task['id'] = _uuid(task['id'], 'weekly_plan task id')
+            if task['id'] in seen_task_ids:
+                raise ApiProblem(400, 'weekly_plan task IDs must be unique.')
+            seen_task_ids.add(task['id'])
+            if not isinstance(task['title'], str) or not task['title'].strip():
+                raise ApiProblem(400, 'weekly_plan task title must be a non-empty string.')
+            if 'module_id' in task:
+                task['module_id'] = _uuid(task['module_id'], 'weekly_plan module id')
+            if 'lesson_id' in task:
+                if 'module_id' not in task:
+                    raise ApiProblem(400, 'weekly_plan lesson_id requires module_id.')
+                task['lesson_id'] = _uuid(task['lesson_id'], 'weekly_plan lesson id')
+
+
+def _validate_weekly_plan_curriculum_references(client, course_id: str, plan: list[dict]):
+    tasks = [task for week in plan for task in week['tasks']]
+    module_ids = {task['module_id'] for task in tasks if 'module_id' in task}
+    if not module_ids:
+        return
+
+    module_rows = (
+        client.table('module')
+        .select('id')
+        .eq('course_id', course_id)
+        .in_('id', list(module_ids))
+        .execute()
+        .data
+    )
+    saved_module_ids = {str(module['id']) for module in module_rows}
+    if module_ids - saved_module_ids:
+        raise ApiProblem(
+            400,
+            'Weekly plan module selections must belong to this course. Remove tasks linked to removed modules.',
+        )
+
+    lesson_tasks = [task for task in tasks if 'lesson_id' in task]
+    lesson_ids = {task['lesson_id'] for task in lesson_tasks}
+    if not lesson_ids:
+        return
+    lesson_rows = (
+        client.table('lesson')
+        .select('id,module_id')
+        .in_('id', list(lesson_ids))
+        .execute()
+        .data
+    )
+    saved_lesson_modules = {
+        str(lesson['id']): str(lesson['module_id'])
+        for lesson in lesson_rows
+    }
+    if any(
+        saved_lesson_modules.get(task['lesson_id']) != task['module_id']
+        for task in lesson_tasks
+    ):
+        raise ApiProblem(
+            400,
+            'Weekly plan lesson selections must belong to their selected modules. Remove tasks linked to removed lessons.',
+        )
 
 
 @api_errors
@@ -283,7 +406,8 @@ def courses(request):
             .limit(50)
             .execute()
         )
-        return JsonResponse({'results': response.data}, status=200)
+        results = _attach_course_rating_summaries(client, response.data)
+        return JsonResponse({'results': results}, status=200)
 
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
@@ -303,6 +427,12 @@ def courses(request):
         'created_at': now,
         'updated_at': now,
     }
+    if 'weekly_plan' in payload:
+        _validate_weekly_plan_curriculum_references(
+            client,
+            record['id'],
+            payload['weekly_plan'],
+        )
     response = client.table('course').insert(record).execute()
     return JsonResponse({'course': response.data[0]}, status=201)
 
@@ -321,7 +451,9 @@ def course_detail(request, course_id: str):
         response = query.maybe_single().execute()
         if response is None or not response.data:
             raise ApiProblem(404, 'Course not found.')
-        return JsonResponse({'course': response.data})
+        course = _attach_course_rating_summaries(client, [response.data])[0]
+        course['rating_notes'] = _public_course_rating_notes(client, course_id)
+        return JsonResponse({'course': course})
 
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
@@ -330,6 +462,8 @@ def course_detail(request, course_id: str):
     payload = _validate_course_fields(_json_body(request), allowed_fields)
     if not payload:
         raise ApiProblem(400, 'Provide at least one course field to update.')
+    if 'weekly_plan' in payload:
+        _validate_weekly_plan_curriculum_references(client, course_id, payload['weekly_plan'])
     payload['updated_at'] = timezone.now().isoformat()
     response = (
         client.table('course')
@@ -341,6 +475,143 @@ def course_detail(request, course_id: str):
     if not response.data:
         raise ApiProblem(404, 'Course not found or you do not have permission to update it.')
     return JsonResponse({'course': response.data[0]})
+
+
+def _attach_course_rating_summaries(client, courses: list[dict]) -> list[dict]:
+    course_ids = [str(course['id']) for course in courses if course.get('id')]
+    summaries = _course_rating_summaries(client, course_ids)
+
+    return [
+        {
+            **course,
+            'avg_rating': summaries.get(str(course['id']), {}).get('avg_rating', 0),
+            'total_reviews': summaries.get(str(course['id']), {}).get('total_reviews', 0),
+        }
+        for course in courses
+    ]
+
+
+def _course_rating_summaries(client, course_ids: list[str]) -> dict[str, dict]:
+    if not course_ids:
+        return {}
+    rows = client.rpc(
+        'get_course_rating_summaries',
+        {'p_course_ids': course_ids},
+    ).execute().data
+    return {
+        str(row['course_id']): {
+            'avg_rating': float(row['avg_rating']),
+            'total_reviews': row['total_reviews'],
+        }
+        for row in rows
+    }
+
+
+def _public_course_rating_notes(client, course_id: str) -> list[dict]:
+    return client.rpc(
+        'get_course_rating_notes',
+        {'p_course_id': course_id},
+    ).execute().data
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def course_rating(request, course_id: str):
+    course_id = _uuid(course_id, 'course_id')
+    if request.method == 'GET':
+        client, profile = _authenticated_user(request)
+        _require_role(profile, 'student')
+        return JsonResponse(_course_rating_payload(client, course_id, profile['id']))
+
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    payload = _json_body(request)
+    if 'rating' not in payload or set(payload) - {'rating', 'note'}:
+        raise ApiProblem(400, 'Provide a rating from 1 to 5 and an optional note.')
+    rating = _validate_course_rating(payload['rating'])
+    note = _validate_course_rating_note(payload['note']) if 'note' in payload else None
+
+    course = (
+        client.table('course')
+        .select('id')
+        .eq('id', course_id)
+        .maybe_single()
+        .execute()
+    )
+    if not course or not course.data:
+        raise ApiProblem(404, 'Course not found.')
+    enrollment = (
+        client.table('enrollment')
+        .select('id,completed_at,expires_at')
+        .eq('user_id', profile['id'])
+        .eq('course_id', course_id)
+        .execute()
+        .data
+    )
+    if not _is_course_rating_eligible(enrollment):
+        raise ApiProblem(403, 'Only students currently enrolled in this course may rate it.')
+
+    rating_record = {
+        'course_id': course_id,
+        'user_id': profile['id'],
+        'rating': rating,
+    }
+    if 'note' in payload:
+        rating_record['note'] = note
+    client.table('course_rating').upsert(
+        rating_record,
+        on_conflict='course_id,user_id',
+    ).execute()
+    return JsonResponse(_course_rating_payload(client, course_id, profile['id']))
+
+
+def _course_rating_payload(client, course_id: str, user_id: str) -> dict:
+    course = (
+        client.table('course')
+        .select('id')
+        .eq('id', course_id)
+        .maybe_single()
+        .execute()
+    )
+    if not course or not course.data:
+        raise ApiProblem(404, 'Course not found.')
+    summary = _course_rating_summaries(client, [course_id]).get(
+        course_id,
+        {'avg_rating': 0, 'total_reviews': 0},
+    )
+    notes = _public_course_rating_notes(client, course_id)
+    own_rating = (
+        client.table('course_rating')
+        .select('rating,note')
+        .eq('course_id', course_id)
+        .eq('user_id', user_id)
+        .maybe_single()
+        .execute()
+    )
+    enrollment = (
+        client.table('enrollment')
+        .select('id,completed_at,expires_at')
+        .eq('user_id', user_id)
+        .eq('course_id', course_id)
+        .execute()
+        .data
+    )
+    return {
+        **summary,
+        'my_rating': own_rating.data['rating'] if own_rating and own_rating.data else None,
+        'my_note': own_rating.data['note'] if own_rating and own_rating.data else None,
+        'can_rate': _is_course_rating_eligible(enrollment),
+        'notes': notes,
+    }
+
+
+def _is_course_rating_eligible(enrollments: list[dict]) -> bool:
+    now = timezone.now()
+    return any(
+        bool(enrollment.get('completed_at'))
+        or _parse_datetime(enrollment['expires_at'], 'enrollment expires_at') > now
+        for enrollment in enrollments
+    )
 
 
 @api_errors
@@ -381,52 +652,213 @@ def enrollments(request):
 
         query = (
             client.table('enrollment')
-            .select('id,user_id,course_id,created_at,updated_at,completed_at')
+            .select(
+                'id,user_id,course_id,created_at,updated_at,completed_at,attempt_number,'
+                'starts_at,timeframe_days,weekly_plan_snapshot,expires_at'
+            )
         )
         if role == 'student':
             query = query.eq('user_id', profile['id'])
         elif role == 'tutor':
             query = query.in_('course_id', course_ids)
-        response = query.order('created_at', desc=True).execute()
-        return JsonResponse({'results': response.data})
+        response = query.order(
+            'attempt_number' if role == 'student' else 'created_at',
+            desc=True,
+        ).execute()
+        rows = response.data
+        if role == 'student':
+            latest_by_course = {}
+            for row in rows:
+                latest_by_course.setdefault(row['course_id'], row)
+            rows = list(latest_by_course.values())
+        task_progress_by_enrollment = {}
+        if role == 'student' and rows:
+            progress_response = (
+                client.table('enrollment_weekly_task_progress')
+                .select('enrollment_id,task_id')
+                .in_('enrollment_id', [row['id'] for row in rows])
+                .eq('user_id', profile['id'])
+                .execute()
+            )
+            for progress in progress_response.data:
+                task_progress_by_enrollment.setdefault(
+                    progress['enrollment_id'], [],
+                ).append(progress['task_id'])
+
+        now = timezone.now()
+        released_plans_by_enrollment = {}
+        curriculum_task_ids_by_enrollment = {}
+        auto_completed_task_ids_by_enrollment = {}
+        if role == 'student':
+            for row in rows:
+                starts_at = _parse_datetime(row['starts_at'], 'enrollment starts_at')
+                released_plans_by_enrollment[row['id']] = _released_weekly_plan(
+                    row['weekly_plan_snapshot'],
+                    starts_at,
+                    now,
+                )
+            (
+                curriculum_task_ids_by_enrollment,
+                auto_completed_task_ids_by_enrollment,
+            ) = _curriculum_task_completion(
+                client,
+                profile['id'],
+                released_plans_by_enrollment,
+            )
+
+        results = []
+        for row in rows:
+            starts_at = _parse_datetime(row['starts_at'], 'enrollment starts_at')
+            timeframe_days = row['timeframe_days']
+            original_deadline = starts_at + timedelta(days=timeframe_days)
+            expires_at = _parse_datetime(row['expires_at'], 'enrollment expires_at')
+            weekly_plan = released_plans_by_enrollment.get(
+                row['id'],
+                row['weekly_plan_snapshot'],
+            )
+            if row.get('completed_at'):
+                status = 'Completed'
+            elif now >= expires_at:
+                status = 'Expired'
+            elif now >= original_deadline:
+                status = 'Extension'
+            else:
+                status = 'Active'
+            completed_task_ids = task_progress_by_enrollment.get(row['id'], [])
+            if role == 'student':
+                linked_task_ids = curriculum_task_ids_by_enrollment.get(
+                    row['id'],
+                    set(),
+                )
+                manual_task_ids = [
+                    task_id for task_id in completed_task_ids
+                    if task_id not in linked_task_ids
+                ]
+                completed_task_ids = list(dict.fromkeys([
+                    *manual_task_ids,
+                    *auto_completed_task_ids_by_enrollment.get(row['id'], set()),
+                ]))
+            enrollment_data = {**row}
+            enrollment_data.pop('weekly_plan_snapshot', None)
+            results.append({
+                **enrollment_data,
+                'status': status,
+                'original_deadline_at': original_deadline.isoformat(),
+                'weekly_plan': weekly_plan,
+                'weekly_plan_total_weeks': len(row['weekly_plan_snapshot']),
+                'completed_task_ids': completed_task_ids,
+            })
+        return JsonResponse({'results': results})
 
     _require_role(profile, 'student')
     payload = _json_body(request)
     if set(payload) != {'course_id'}:
         raise ApiProblem(400, 'Provide only course_id.')
     course_id = _uuid(payload['course_id'], 'course_id')
-    course_response = (
-        client.table('course')
-        .select('id')
-        .eq('id', course_id)
-        .eq('status', 'Published')
-        .maybe_single()
-        .execute()
-    )
-    if course_response is None or not course_response.data:
-        raise ApiProblem(404, 'Published course not found.')
+    response = client.rpc(
+        'create_lms_enrollment',
+        {'p_course_id': course_id},
+    ).execute()
+    if not response.data:
+        raise ApiProblem(502, 'The enrollment service did not return the new enrollment.')
+    enrollment = response.data[0] if isinstance(response.data, list) else response.data
+    return JsonResponse({'enrollment': enrollment}, status=201)
 
-    enrollment_response = (
-        client.table('enrollment')
-        .select('id')
-        .eq('user_id', profile['id'])
-        .eq('course_id', course_id)
-        .maybe_single()
-        .execute()
-    )
-    if enrollment_response is not None and enrollment_response.data:
-        raise ApiProblem(409, 'You are already enrolled in this course.')
 
-    now = timezone.now().isoformat()
-    record = {
-        'id': str(uuid4()),
-        'user_id': profile['id'],
-        'course_id': course_id,
-        'created_at': now,
-        'updated_at': now,
+def _released_weekly_plan(plan: list[dict], starts_at: datetime, now: datetime) -> list[dict]:
+    elapsed_days = max(0, (now - starts_at).days)
+    available_week_number = elapsed_days // 7 + 1
+    return [
+        week for week in plan
+        if week.get('week_number', available_week_number + 1) <= available_week_number
+    ]
+
+
+def _curriculum_task_completion(
+    client,
+    user_id: str,
+    plans_by_enrollment: dict[str, list[dict]],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    linked_task_ids = {enrollment_id: set() for enrollment_id in plans_by_enrollment}
+    auto_completed_task_ids = {
+        enrollment_id: set() for enrollment_id in plans_by_enrollment
     }
-    response = client.table('enrollment').insert(record).execute()
-    return JsonResponse({'enrollment': response.data[0]}, status=201)
+    direct_lesson_ids = set()
+    module_ids = set()
+
+    for enrollment_id, plan in plans_by_enrollment.items():
+        for week in plan:
+            for task in week['tasks']:
+                module_id = task.get('module_id')
+                lesson_id = task.get('lesson_id')
+                if not module_id and not lesson_id:
+                    continue
+                linked_task_ids[enrollment_id].add(task['id'])
+                if lesson_id:
+                    direct_lesson_ids.add(lesson_id)
+                elif module_id:
+                    module_ids.add(module_id)
+
+    if not direct_lesson_ids and not module_ids:
+        return linked_task_ids, auto_completed_task_ids
+
+    lessons_by_module = {}
+    if module_ids:
+        lesson_rows = (
+            client.table('lesson')
+            .select('id,module_id')
+            .in_('module_id', list(module_ids))
+            .execute()
+            .data
+        )
+        for lesson in lesson_rows:
+            lessons_by_module.setdefault(str(lesson['module_id']), set()).add(
+                str(lesson['id'])
+            )
+
+    progress_lesson_ids = set(direct_lesson_ids)
+    for lessons in lessons_by_module.values():
+        progress_lesson_ids.update(lessons)
+    if not progress_lesson_ids:
+        return linked_task_ids, auto_completed_task_ids
+
+    progress_rows = (
+        client.table('lesson_progress')
+        .select('lesson_id,completed_at')
+        .eq('user_id', user_id)
+        .in_('lesson_id', list(progress_lesson_ids))
+        .execute()
+        .data
+    )
+    completed_lesson_ids = {
+        str(progress['lesson_id'])
+        for progress in progress_rows
+        if progress.get('completed_at') is not None
+    }
+
+    for enrollment_id, plan in plans_by_enrollment.items():
+        for week in plan:
+            for task in week['tasks']:
+                lesson_id = task.get('lesson_id')
+                module_id = task.get('module_id')
+                if lesson_id and lesson_id in completed_lesson_ids:
+                    auto_completed_task_ids[enrollment_id].add(task['id'])
+                elif module_id and not lesson_id:
+                    module_lessons = lessons_by_module.get(module_id, set())
+                    if module_lessons and module_lessons <= completed_lesson_ids:
+                        auto_completed_task_ids[enrollment_id].add(task['id'])
+
+    return linked_task_ids, auto_completed_task_ids
+
+
+def _parse_datetime(value, field: str):
+    if not isinstance(value, str):
+        raise ApiProblem(502, f'The database returned an invalid {field}.')
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        raise ApiProblem(502, f'The database returned an invalid {field}.') from None
+    return timezone.make_aware(parsed) if timezone.is_naive(parsed) else parsed
 
 
 @api_errors
