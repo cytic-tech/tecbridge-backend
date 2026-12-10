@@ -364,6 +364,11 @@ h1 {
   color: #7ee0a4;
 }
 
+.method-put {
+  background: #1c2b1d;
+  color: #b6e989;
+}
+
 .method-patch {
   background: #352c1a;
   color: var(--orange);
@@ -886,6 +891,11 @@ kbd {
 .method-post {
   background: #193020;
   color: #9adea7;
+}
+
+.method-put {
+  background: #1c2b1d;
+  color: #b6e989;
 }
 
 .method-patch {

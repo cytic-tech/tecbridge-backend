@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 from functools import wraps
 from json import JSONDecodeError
@@ -25,6 +26,7 @@ COURSE_FIELDS = (
 PROFILE_FIELDS = (
     'id,first_name,second_name,email,phone,country,socials,role,avatar,bio'
 )
+ADMIN_DIRECTORY_FIELDS = 'id,first_name,second_name,email,role,avatar,bio,created_at'
 COURSE_STATUSES = {'Draft', 'Published', 'Cancelled'}
 COURSE_LEVELS = {'General', 'Fundamental', 'Intermediate', 'Advanced'}
 TUTOR_COURSE_FIELDS = {
@@ -113,6 +115,7 @@ def api_root(request):
         'endpoints': [
             {'method': 'GET', 'path': '/api/docs/'},
             {'method': 'GET', 'path': '/api/health/'},
+            {'method': 'GET', 'path': '/api/admin/users/'},
             {'method': 'GET, POST', 'path': '/api/categories/'},
             {'method': 'PATCH, DELETE', 'path': '/api/categories/{category_id}/'},
             {'method': 'POST', 'path': '/api/uploads/profile-image/'},
@@ -148,8 +151,14 @@ def api_root(request):
             {'method': 'PATCH, DELETE', 'path': '/api/comments/{comment_id}/'},
             {'method': 'GET, POST', 'path': '/api/certificates/'},
             {'method': 'GET', 'path': '/api/xp/'},
+            {'method': 'GET, PUT', 'path': '/api/xp/settings/'},
             {'method': 'GET', 'path': '/api/analytics/student/'},
             {'method': 'GET', 'path': '/api/analytics/tutor/'},
+            {'method': 'GET', 'path': '/api/analytics/admin/'},
+            {'method': 'GET', 'path': '/api/analytics/admin/at-risk-learners/'},
+            {'method': 'GET', 'path': '/api/analytics/admin/courses/'},
+            {'method': 'GET', 'path': '/api/analytics/admin/pending-work/'},
+            {'method': 'GET', 'path': '/api/admin/certificates/'},
             {'method': 'GET', 'path': '/api/tutor/students/'},
             {'method': 'GET', 'path': '/api/me/'},
             {'method': 'GET, POST', 'path': '/api/enrollments/'},
@@ -167,6 +176,60 @@ def api_docs(request):
             headers={'Allow': 'GET'},
         )
     return render(request, 'lms_api/api_docs.html')
+
+
+@api_errors
+@api_methods('GET')
+def admin_users(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+
+    role_filter = request.GET.get('role', '').strip().lower()
+    role_values = {
+        'admin': 'Admin',
+        'instructor': 'Tutor',
+        'student': 'Student',
+        'tutor': 'Tutor',
+    }
+    if role_filter and role_filter not in role_values:
+        raise ApiProblem(400, 'role must be admin, tutor, instructor, or student.')
+
+    search = request.GET.get('search', '').strip()
+    if search and (
+        len(search) > 100
+        or not re.fullmatch(r'[\w@.+\- ]+', search, flags=re.UNICODE)
+    ):
+        raise ApiProblem(400, 'search may contain letters, numbers, spaces, and @ . + - _ only.')
+
+    raw_limit = request.GET.get('limit', '50')
+    if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 100:
+        raise ApiProblem(400, 'limit must be an integer between 1 and 100.')
+    limit = int(raw_limit)
+
+    raw_offset = request.GET.get('offset', '0')
+    if not raw_offset.isascii() or not raw_offset.isdigit() or int(raw_offset) > 100000:
+        raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
+    offset = int(raw_offset)
+
+    query = client.table('users').select(ADMIN_DIRECTORY_FIELDS, count='exact')
+    if role_filter:
+        query = query.eq('role', role_values[role_filter])
+    if search:
+        pattern = f'*{search}*'
+        query = query.or_(
+            f'first_name.ilike.{pattern},second_name.ilike.{pattern},email.ilike.{pattern}'
+        )
+    response = (
+        query.order('created_at', desc=True)
+        .range(offset, offset + limit - 1)
+        .execute()
+    )
+    return JsonResponse({
+        'total': response.count or 0,
+        'limit': limit,
+        'offset': offset,
+        'results': response.data,
+    })
 
 
 def _json_body(request: HttpRequest) -> dict:
@@ -397,15 +460,15 @@ def health(request):
 @api_methods('GET', 'POST')
 def courses(request):
     if request.method == 'GET':
-        client = get_supabase_client()
-        response = (
-            client.table('course')
-            .select(COURSE_FIELDS)
-            .eq('status', 'Published')
-            .order('created_at', desc=True)
-            .limit(50)
-            .execute()
-        )
+        if request.headers.get('Authorization'):
+            client, profile = _authenticated_user(request)
+        else:
+            client = get_supabase_client()
+            profile = None
+        query = client.table('course').select(COURSE_FIELDS)
+        if str((profile or {}).get('role', '')).strip().lower() != 'admin':
+            query = query.eq('status', 'Published')
+        response = query.order('created_at', desc=True).limit(50).execute()
         results = _attach_course_rating_summaries(client, response.data)
         return JsonResponse({'results': results}, status=200)
 
@@ -635,6 +698,9 @@ def course_instructor(request, course_id: str):
 def enrollments(request):
     client, profile = _authenticated_user(request)
     if request.method == 'GET':
+        course_id = request.GET.get('course_id')
+        if course_id:
+            course_id = _uuid(course_id, 'course_id')
         role = str(profile.get('role', '')).strip().lower()
         course_ids = None
         if role == 'tutor':
@@ -645,38 +711,65 @@ def enrollments(request):
                 .execute()
             )
             course_ids = [course['id'] for course in courses_response.data]
-            if not course_ids:
-                return JsonResponse({'results': []})
         elif role not in {'student', 'admin'}:
             raise ApiProblem(403, 'You do not have permission to perform this action.')
 
-        query = (
-            client.table('enrollment')
-            .select(
-                'id,user_id,course_id,created_at,updated_at,completed_at,attempt_number,'
-                'starts_at,timeframe_days,weekly_plan_snapshot,expires_at'
-            )
+        enrollment_fields = (
+            'id,user_id,course_id,created_at,updated_at,completed_at,attempt_number,'
+            'starts_at,timeframe_days,weekly_plan_snapshot,expires_at'
         )
-        if role == 'student':
-            query = query.eq('user_id', profile['id'])
-        elif role == 'tutor':
-            query = query.in_('course_id', course_ids)
-        response = query.order(
-            'attempt_number' if role == 'student' else 'created_at',
-            desc=True,
-        ).execute()
-        rows = response.data
-        if role == 'student':
+        rows = []
+        if role != 'tutor' or course_ids:
+            query = (
+                client.table('enrollment')
+                .select(enrollment_fields)
+            )
+            if role == 'student':
+                query = query.eq('user_id', profile['id'])
+            elif role == 'tutor':
+                query = query.in_('course_id', course_ids)
+            if course_id:
+                query = query.eq('course_id', course_id)
+            response = query.order(
+                'attempt_number' if role == 'student' else 'created_at',
+                desc=True,
+            ).execute()
+            rows = response.data
+
+        learner_rows = []
+        if role == 'tutor':
+            learner_response = (
+                client.table('enrollment')
+                .select(enrollment_fields)
+                .eq('user_id', profile['id'])
+            )
+            if course_id:
+                learner_response = learner_response.eq('course_id', course_id)
+            learner_response = learner_response.order(
+                'attempt_number', desc=True,
+            ).execute()
+            latest_by_course = {}
+            for row in learner_response.data:
+                latest_by_course.setdefault(row['course_id'], row)
+            learner_rows = list(latest_by_course.values())
+            existing_ids = {row['id'] for row in rows}
+            rows.extend(row for row in learner_rows if row['id'] not in existing_ids)
+        elif role == 'student':
             latest_by_course = {}
             for row in rows:
                 latest_by_course.setdefault(row['course_id'], row)
             rows = list(latest_by_course.values())
+
+        learner_enrollment_ids = {
+            row['id'] for row in rows
+            if row.get('user_id') == profile['id']
+        }
         task_progress_by_enrollment = {}
-        if role == 'student' and rows:
+        if learner_enrollment_ids:
             progress_response = (
                 client.table('enrollment_weekly_task_progress')
                 .select('enrollment_id,task_id')
-                .in_('enrollment_id', [row['id'] for row in rows])
+                .in_('enrollment_id', list(learner_enrollment_ids))
                 .eq('user_id', profile['id'])
                 .execute()
             )
@@ -689,8 +782,10 @@ def enrollments(request):
         released_plans_by_enrollment = {}
         curriculum_task_ids_by_enrollment = {}
         auto_completed_task_ids_by_enrollment = {}
-        if role == 'student':
+        if learner_enrollment_ids:
             for row in rows:
+                if row['id'] not in learner_enrollment_ids:
+                    continue
                 starts_at = _parse_datetime(row['starts_at'], 'enrollment starts_at')
                 released_plans_by_enrollment[row['id']] = _released_weekly_plan(
                     row['weekly_plan_snapshot'],
@@ -725,7 +820,7 @@ def enrollments(request):
             else:
                 status = 'Active'
             completed_task_ids = task_progress_by_enrollment.get(row['id'], [])
-            if role == 'student':
+            if row['id'] in learner_enrollment_ids:
                 linked_task_ids = curriculum_task_ids_by_enrollment.get(
                     row['id'],
                     set(),
@@ -750,7 +845,7 @@ def enrollments(request):
             })
         return JsonResponse({'results': results})
 
-    _require_role(profile, 'student')
+    _require_role(profile, 'student', 'tutor', 'admin')
     payload = _json_body(request)
     if set(payload) != {'course_id'}:
         raise ApiProblem(400, 'Provide only course_id.')

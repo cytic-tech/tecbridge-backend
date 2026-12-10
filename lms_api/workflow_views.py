@@ -151,15 +151,65 @@ def _require_enrollment(client, profile: dict, course_id: str) -> dict:
     return enrollment
 
 
+def _require_course_learner(client, profile: dict, course_id: str) -> dict:
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        return _require_enrollment(client, profile, course_id)
+    if role not in {'tutor', 'admin'}:
+        raise ApiProblem(403, 'You do not have permission to perform this action.')
+
+    course = _get_one(client, 'course', 'id,instructor_id,status', id=course_id)
+    if not course:
+        raise ApiProblem(404, 'Course not found.')
+    if role == 'tutor' and course.get('instructor_id') == profile['id']:
+        raise ApiProblem(403, 'Tutors can only learn in courses taught by other tutors.')
+    if course.get('status') != 'Published':
+        raise ApiProblem(403, 'Learners can only enroll in published courses.')
+    return _require_enrollment(client, profile, course_id)
+
+
+def _require_course_learner_or_staff(client, profile: dict, course_id: str) -> bool:
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        _require_course_learner(client, profile, course_id)
+        return True
+    if role == 'tutor':
+        course = _get_one(client, 'course', 'id,instructor_id,status', id=course_id)
+        if not course:
+            raise ApiProblem(404, 'Course not found.')
+        if course.get('instructor_id') != profile['id']:
+            _require_course_learner(client, profile, course_id)
+            return True
+        _require_course_staff(client, profile, course_id)
+        return False
+    if role == 'admin':
+        _require_course_staff(client, profile, course_id)
+        return False
+    raise ApiProblem(403, 'You do not have permission to perform this action.')
+
+
+def _require_course_participant(client, profile: dict, course_id: str) -> dict:
+    role = str(profile.get('role', '')).strip().lower()
+    if role == 'student':
+        return _require_enrollment(client, profile, course_id)
+    if role == 'admin':
+        return _require_course_staff(client, profile, course_id)
+    if role != 'tutor':
+        raise ApiProblem(403, 'You do not have permission to perform this action.')
+
+    course = _get_one(client, 'course', 'id,instructor_id,status', id=course_id)
+    if not course:
+        raise ApiProblem(404, 'Course not found.')
+    if course.get('instructor_id') != profile['id'] and course.get('status') != 'Published':
+        raise ApiProblem(403, 'Tutors can only learn from published courses they do not own.')
+    return course
+
+
 def _authorize_course_read(client, request: HttpRequest, course_id: str) -> dict | None:
     if not request.headers.get('Authorization'):
         return None
     client, profile = _authenticated_user(request)
-    role = str(profile.get('role', '')).strip().lower()
-    if role == 'student':
-        _require_enrollment(client, profile, course_id)
-    else:
-        _require_course_staff(client, profile, course_id)
+    _require_course_participant(client, profile, course_id)
     return profile
 
 
@@ -415,11 +465,7 @@ def module_resource_signed_url(request: HttpRequest, module_id: str):
     module_id = _uuid(module_id, 'module_id')
     client, profile = _authenticated_user(request)
     course_id = _course_for_module(client, module_id)
-    role = str(profile.get('role', '')).strip().lower()
-    if role == 'student':
-        _require_enrollment(client, profile, course_id)
-    else:
-        _require_course_staff(client, profile, course_id)
+    _require_course_participant(client, profile, course_id)
 
     payload = _allowed(_json_body(request), {'path'}, 'resource')
     path = _body_string(payload, 'path')
@@ -610,12 +656,12 @@ def lesson_detail(request: HttpRequest, lesson_id: str):
 @api_methods('POST')
 def complete_lesson(request: HttpRequest, lesson_id: str):
     lesson_id = _uuid(lesson_id, 'lesson_id')
-    _, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
+    client, profile = _authenticated_user(request)
+    course_id, _ = _course_for_lesson(client, lesson_id)
+    _require_course_learner(client, profile, course_id)
     payload = _json_body(request) if request.body else {}
     if payload:
         raise ApiProblem(400, 'No request fields are accepted for lesson completion.')
-    client = get_supabase_client(_token(request))
     progress = client.rpc('complete_lms_lesson', {'p_lesson_id': lesson_id}).execute().data
     return JsonResponse({'progress': progress})
 
@@ -624,7 +670,29 @@ def complete_lesson(request: HttpRequest, lesson_id: str):
 @api_methods('GET')
 def lesson_progress(request: HttpRequest):
     client, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
+    _require_role(profile, 'student', 'tutor', 'admin')
+    course_id = request.GET.get('course_id')
+    lesson_ids = None
+    if course_id:
+        course_id = _uuid(course_id, 'course_id')
+        modules = _all_rows(
+            client.table('module')
+            .select('id')
+            .eq('course_id', course_id)
+            .limit(1000)
+        )
+        module_ids = [module['id'] for module in modules]
+        if not module_ids:
+            return JsonResponse({'results': []})
+        lessons = _all_rows(
+            client.table('lesson')
+            .select('id')
+            .in_('module_id', module_ids)
+            .limit(10000)
+        )
+        lesson_ids = [lesson['id'] for lesson in lessons]
+        if not lesson_ids:
+            return JsonResponse({'results': []})
     query = (
         client.table('lesson_progress')
         .select('id,user_id,lesson_id,completed_at')
@@ -632,6 +700,8 @@ def lesson_progress(request: HttpRequest):
         .order('completed_at', desc=True)
         .limit(10000)
     )
+    if lesson_ids is not None:
+        query = query.in_('lesson_id', lesson_ids)
     return JsonResponse({'results': _all_rows(query)})
 
 
@@ -645,7 +715,16 @@ def enrollment_weekly_task_progress(
     enrollment_id = _uuid(enrollment_id, 'enrollment_id')
     task_id = _uuid(task_id, 'task_id')
     client, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
+    enrollment = _get_one(
+        client,
+        'enrollment',
+        'id,user_id,course_id',
+        id=enrollment_id,
+        user_id=profile['id'],
+    )
+    if not enrollment:
+        raise ApiProblem(404, 'Enrollment not found.')
+    _require_course_learner(client, profile, enrollment['course_id'])
     payload = _json_body(request)
     if set(payload) != {'completed'} or not isinstance(payload['completed'], bool):
         raise ApiProblem(400, 'Provide only completed as a boolean.')
@@ -812,19 +891,19 @@ def quiz_attempts(request: HttpRequest, quiz_id: str):
     client, profile = _authenticated_user(request)
     _require_role(profile, 'student', 'tutor', 'admin')
     course_id, _ = _course_for_quiz(client, quiz_id)
-    role = str(profile.get('role', '')).strip().lower()
-    if role == 'student':
-        _require_enrollment(client, profile, course_id)
-    else:
-        _require_course_staff(client, profile, course_id)
+    is_learner = _require_course_learner_or_staff(client, profile, course_id)
     if request.method == 'GET':
         query = client.table('quiz_table').select(
             'id,user_id,score,is_passed,quiz_id,taken_at,total_qns,created_at,updated_at'
         ).eq('quiz_id', quiz_id).order('taken_at', desc=True).limit(200)
-        if role == 'student':
+        if is_learner:
             query = query.eq('user_id', profile['id'])
         return JsonResponse({'results': _all_rows(query)})
-    _require_role(profile, 'student')
+
+    if not is_learner:
+        if str(profile.get('role', '')).strip().lower() != 'admin':
+            raise ApiProblem(403, 'Course staff cannot submit learner quiz attempts.')
+        _require_course_learner(client, profile, course_id)
     payload = _allowed(_json_body(request), {'answers'}, 'quiz attempt')
     answers = payload.get('answers')
     if not isinstance(answers, dict) or not answers:
@@ -908,11 +987,7 @@ def assignment_submissions(request: HttpRequest, assignment_id: str):
     if not assignment:
         raise ApiProblem(404, 'Assignment not found.')
     course_id = _course_for_module(client, assignment['module_id'])
-    role = str(profile.get('role', '')).strip().lower()
-    if role == 'student':
-        _require_enrollment(client, profile, course_id)
-    else:
-        _require_course_staff(client, profile, course_id)
+    is_learner = _require_course_learner_or_staff(client, profile, course_id)
     if request.method == 'GET':
         query = (
             client.table('assignment_upload')
@@ -921,10 +996,13 @@ def assignment_submissions(request: HttpRequest, assignment_id: str):
             .order('created_at', desc=True)
             .limit(200)
         )
-        if role == 'student':
+        if is_learner:
             query = query.eq('user_id', profile['id'])
         return JsonResponse({'results': _all_rows(query)})
-    _require_role(profile, 'student')
+    if not is_learner:
+        if str(profile.get('role', '')).strip().lower() != 'admin':
+            raise ApiProblem(403, 'Course staff cannot submit learner assignments.')
+        _require_course_learner(client, profile, course_id)
     payload = _allowed(_json_body(request), {'upload_url'}, 'submission')
     upload_url = _body_string(payload, 'upload_url')
     if len(upload_url) > 2048:
@@ -1026,11 +1104,7 @@ def forum_discussions(request: HttpRequest, forum_id: str):
         )
         return JsonResponse({'results': rows})
     client, profile = _authenticated_user(request)
-    role = str(profile.get('role', '')).strip().lower()
-    if role == 'student':
-        _require_enrollment(client, profile, forum['course_id'])
-    else:
-        _require_course_staff(client, profile, forum['course_id'])
+    _require_course_participant(client, profile, forum['course_id'])
     payload = _allowed(_json_body(request), {'title'}, 'discussion')
     _text(payload, 'title', required=True)
     discussion = _insert(
@@ -1063,10 +1137,13 @@ def discussion_detail(request: HttpRequest, discussion_id: str):
         return JsonResponse({'discussion': discussion})
     client, profile = _authenticated_user(request)
     role = str(profile.get('role', '')).strip().lower()
-    is_staff = role in {'tutor', 'admin'}
-    if is_staff:
+    is_staff = role == 'admin'
+    if role == 'admin':
         _require_course_staff(client, profile, forum['course_id'])
-    elif discussion.get('created_by') != profile['id']:
+    elif role == 'tutor':
+        course = _require_course_participant(client, profile, forum['course_id'])
+        is_staff = course.get('instructor_id') == profile['id']
+    if not is_staff and discussion.get('created_by') != profile['id']:
         raise ApiProblem(403, 'Only the discussion author or course staff may change it.')
     if request.method == 'DELETE':
         _delete(client, 'discussions', discussion_id)
@@ -1103,11 +1180,7 @@ def discussion_posts(request: HttpRequest, discussion_id: str):
         )
         return JsonResponse({'results': rows})
     client, profile = _authenticated_user(request)
-    role = str(profile.get('role', '')).strip().lower()
-    if role == 'student':
-        _require_enrollment(client, profile, forum['course_id'])
-    else:
-        _require_course_staff(client, profile, forum['course_id'])
+    _require_course_participant(client, profile, forum['course_id'])
     payload = _allowed(_json_body(request), {'body', 'parent_id'}, 'post')
     _text(payload, 'body', required=True)
     parent_id = payload.get('parent_id')
@@ -1143,10 +1216,13 @@ def post_detail(request: HttpRequest, post_id: str):
     if not forum:
         raise ApiProblem(404, 'Discussion forum not found.')
     role = str(profile.get('role', '')).strip().lower()
-    is_staff = role in {'tutor', 'admin'}
-    if is_staff:
+    is_staff = role == 'admin'
+    if role == 'admin':
         _require_course_staff(client, profile, forum['course_id'])
-    elif post['user_id'] != profile['id']:
+    elif role == 'tutor':
+        course = _require_course_participant(client, profile, forum['course_id'])
+        is_staff = course.get('instructor_id') == profile['id']
+    if not is_staff and post['user_id'] != profile['id']:
         raise ApiProblem(403, 'Only the post author or course staff may change it.')
     if request.method == 'DELETE':
         _delete(client, 'posts', post_id)
@@ -1174,8 +1250,7 @@ def lesson_comments(request: HttpRequest, lesson_id: str):
         )
         return JsonResponse({'results': rows})
     client, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
-    _require_enrollment(client, profile, course_id)
+    _require_course_learner(client, profile, course_id)
     payload = _allowed(_json_body(request), {'description', 'upload_url'}, 'comment')
     _text(payload, 'description', required=True)
     upload_url = payload.get('upload_url')
@@ -1279,9 +1354,75 @@ def certificates(request: HttpRequest):
 
 @api_errors
 @api_methods('GET')
+def admin_certificates(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+
+    certificate_id = request.GET.get('certificate_id')
+    if certificate_id:
+        certificate_id = _uuid(certificate_id, 'certificate_id')
+
+    limit = _admin_analytics_limit(request, default=50)
+    offset = _admin_analytics_offset(request)
+    query = (
+        client.table('certificate')
+        .select('id,course_id,user_id,issued_at', count='exact')
+        .order('issued_at', desc=True)
+    )
+    if certificate_id:
+        query = query.eq('id', certificate_id)
+    response = query.range(offset, offset + limit - 1).execute()
+    rows = response.data
+    if certificate_id and not rows:
+        raise ApiProblem(404, 'Certificate not found.')
+
+    user_ids = list({row['user_id'] for row in rows})
+    course_ids = list({row['course_id'] for row in rows})
+    users = (
+        client.table('users')
+        .select('id,first_name,second_name,email')
+        .in_('id', user_ids)
+        .execute()
+        .data
+        if user_ids else []
+    )
+    courses = (
+        client.table('course')
+        .select('id,title')
+        .in_('id', course_ids)
+        .execute()
+        .data
+        if course_ids else []
+    )
+    users_by_id = {user['id']: user for user in users}
+    courses_by_id = {course['id']: course for course in courses}
+    results = []
+    for row in rows:
+        user = users_by_id.get(row['user_id'], {})
+        course = courses_by_id.get(row['course_id'], {})
+        user_name = ' '.join(
+            part for part in (user.get('first_name'), user.get('second_name')) if part
+        ).strip() or user.get('email') or 'Unknown learner'
+        results.append({
+            **row,
+            'user_name': user_name,
+            'user_email': user.get('email'),
+            'course_title': course.get('title') or 'Unknown course',
+        })
+
+    return JsonResponse({
+        'total': response.count or 0,
+        'limit': limit,
+        'offset': offset,
+        'results': results,
+    })
+
+
+@api_errors
+@api_methods('GET')
 def xp_events(request: HttpRequest):
     client, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
+    _require_role(profile, 'student', 'tutor', 'admin')
     rows = _all_rows(
         client.table('xp_events')
         .select('id,user_id,source_type,source_id,points')
@@ -1292,10 +1433,48 @@ def xp_events(request: HttpRequest):
 
 
 @api_errors
+@api_methods('GET', 'PUT')
+def xp_settings(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    if request.method == 'GET':
+        response = client.rpc('get_admin_lms_xp_settings').execute()
+    else:
+        payload = _allowed(_json_body(request), {'settings'}, 'XP settings')
+        settings = payload.get('settings')
+        expected_actions = {
+            'lesson_completion',
+            'course_completion',
+            'discussion_post',
+            'lesson_comment',
+        }
+        if not isinstance(settings, dict) or set(settings) != expected_actions:
+            raise ApiProblem(
+                400,
+                'settings must include lesson_completion, course_completion, '
+                'discussion_post, and lesson_comment only.',
+            )
+        for action, points in settings.items():
+            if (
+                not isinstance(points, int)
+                or isinstance(points, bool)
+                or not 0 <= points <= 10000
+            ):
+                raise ApiProblem(400, f'{action} must be an integer between 0 and 10000.')
+        response = client.rpc(
+            'update_admin_lms_xp_settings',
+            {'p_settings': settings},
+        ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'XP settings could not be loaded.')
+    return JsonResponse(response.data)
+
+
+@api_errors
 @api_methods('GET')
 def student_analytics(request: HttpRequest):
     client, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
+    _require_role(profile, 'student', 'tutor', 'admin')
     user_id = profile['id']
     enrollments = _all_rows(
         client.table('enrollment')
@@ -1497,6 +1676,98 @@ def tutor_analytics(request: HttpRequest):
             'course_metrics': result,
         },
     })
+
+
+@api_errors
+@api_methods('GET')
+def admin_analytics(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    response = client.rpc('get_admin_lms_analytics').execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'Admin analytics could not be loaded.')
+    return JsonResponse(response.data)
+
+
+def _admin_analytics_limit(request: HttpRequest, default: int = 100) -> int:
+    raw_value = request.GET.get('limit')
+    if raw_value is None:
+        return default
+    if not raw_value.isascii() or not raw_value.isdigit():
+        raise ApiProblem(400, 'limit must be an integer between 1 and 500.')
+    value = int(raw_value)
+    if not 1 <= value <= 500:
+        raise ApiProblem(400, 'limit must be an integer between 1 and 500.')
+    return value
+
+
+def _admin_analytics_offset(request: HttpRequest) -> int:
+    raw_value = request.GET.get('offset', '0')
+    if not raw_value.isascii() or not raw_value.isdigit():
+        raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
+    value = int(raw_value)
+    if value > 100000:
+        raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
+    return value
+
+
+@api_errors
+@api_methods('GET')
+def admin_at_risk_learners(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    limit = _admin_analytics_limit(request)
+    inactive_days_value = request.GET.get('inactive_days', '14')
+    if not inactive_days_value.isascii() or not inactive_days_value.isdigit():
+        raise ApiProblem(400, 'inactive_days must be an integer between 1 and 90.')
+    inactive_days = int(inactive_days_value)
+    if not 1 <= inactive_days <= 90:
+        raise ApiProblem(400, 'inactive_days must be an integer between 1 and 90.')
+    response = client.rpc(
+        'get_admin_lms_at_risk_learners',
+        {
+            'p_limit': limit,
+            'p_offset': _admin_analytics_offset(request),
+            'p_inactive_days': inactive_days,
+        },
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'At-risk learner analytics could not be loaded.')
+    return JsonResponse(response.data)
+
+
+@api_errors
+@api_methods('GET')
+def admin_course_health(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    response = client.rpc(
+        'get_admin_lms_course_health',
+        {
+            'p_limit': _admin_analytics_limit(request),
+            'p_offset': _admin_analytics_offset(request),
+        },
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'Course health analytics could not be loaded.')
+    return JsonResponse(response.data)
+
+
+@api_errors
+@api_methods('GET')
+def admin_pending_work(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    response = client.rpc(
+        'get_admin_lms_pending_work',
+        {
+            'p_limit': _admin_analytics_limit(request),
+            'p_offset': _admin_analytics_offset(request),
+        },
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'Pending work analytics could not be loaded.')
+    return JsonResponse(response.data)
 
 
 @api_errors

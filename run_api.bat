@@ -28,6 +28,8 @@ for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%ENV_FILE%") do (
     if not "%%A"=="" set "%%A=%%B"
 )
 
+if not defined LMS_API_PORT set "LMS_API_PORT=8002"
+
 if not defined SUPABASE_URL (
     echo SUPABASE_URL is missing in .env.
     goto failed
@@ -62,11 +64,11 @@ set "DJANGO_DEBUG=true"
 if errorlevel 1 goto failed
 
 echo.
-echo Techbridge API: http://127.0.0.1:8000/api/
+echo Techbridge API: http://127.0.0.1:%LMS_API_PORT%/api/
 echo API documentation: API.md
 echo Press Ctrl+C to stop the server.
 echo.
-"%PYTHON%" manage.py runserver 127.0.0.1:8000
+"%PYTHON%" manage.py runserver 127.0.0.1:%LMS_API_PORT%
 set "SERVER_EXIT_CODE=%ERRORLEVEL%"
 pause
 exit /b %SERVER_EXIT_CODE%

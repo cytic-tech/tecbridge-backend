@@ -105,7 +105,7 @@
               <tr><td><span class="role role-public">Anonymous</span></td><td>Health check, published courses and learning-content browsing.</td></tr>
               <tr><td><span class="role role-student">Student</span></td><td>Own profile, enrollments, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses.</td></tr>
               <tr><td><span class="role role-tutor">Tutor</span></td><td>Manage assigned course content, assessments, submissions, forums, certificates, and course analytics.</td></tr>
-              <tr><td><span class="role role-admin">Admin</span></td><td>Manage all courses and categories, content, assessments, submissions, forums, certificates, and tutor analytics.</td></tr>
+              <tr><td><span class="role role-admin">Admin</span></td><td>Read bounded user profiles; manage all courses and categories, content, assessments, submissions, forums, certificates, platform statistics, and analytics.</td></tr>
             </tbody>
           </table>
         </div>
@@ -337,8 +337,8 @@ if (signedOut.error) throw signedOut.error;</code></pre>
           <span class="section-number">05</span>
         </div>
         <article class="endpoint">
-          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
-          <p>Lists the latest attempt for each of the authenticated student's courses. Week 1 is available on enrollment, and one additional week unlocks every seven days from <code>starts_at</code>. Each result includes only released weeks in <code>weekly_plan</code>, <code>weekly_plan_total_weeks</code>, completed task IDs, timeframe, original deadline, expiry, attempt number, and status (<code>Active</code>, <code>Extension</code>, <code>Expired</code>, or <code>Completed</code>). Tasks in locked weeks cannot be updated. Active unfinished enrollments follow course timeframe changes; completed and expired attempts retain their saved deadlines. Empty active plan snapshots are populated when a course plan becomes available.</p>
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student, Tutor, Admin</span></div>
+          <p>Lists the latest attempt for each of the authenticated learner's courses. Tutors also see enrollments for courses they teach; Admins can view all enrollments. Optional <code>course_id</code> limits the response to one course. Week 1 is available on enrollment, and one additional week unlocks every seven days from <code>starts_at</code>. Each result includes only released weeks in <code>weekly_plan</code>, <code>weekly_plan_total_weeks</code>, completed task IDs, timeframe, original deadline, expiry, attempt number, and status (<code>Active</code>, <code>Extension</code>, <code>Expired</code>, or <code>Completed</code>). Tasks in locked weeks cannot be updated. Active unfinished enrollments follow course timeframe changes; completed and expired attempts retain their saved deadlines. Empty active plan snapshots are populated when a course plan becomes available.</p>
           <p class="response-line"><strong>200 OK</strong> returns <code>{"results": [ ... ]}</code>.</p>
         </article>
         <article class="endpoint">
@@ -384,7 +384,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/courses/{course_id}/thumbnail/</code></td><td>POST</td><td>Assigned tutor or Admin uploads the public course thumbnail.</td></tr>
               <tr><td><code>/api/modules/{module_id}/resources/</code><br><code>/api/modules/{module_id}/resources/signed-url/</code></td><td>POST<br>POST</td><td>Course staff upload private resources; enrolled students and course staff request temporary access URLs.</td></tr>
               <tr><td><code>/api/modules/{module_id}/lessons/</code><br><code>/api/lessons/{lesson_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Lessons support Video, Audio, Text, Pdf, and PPT types, notes, content links, and XP value.</td></tr>
-              <tr><td><code>/api/lessons/{lesson_id}/complete/</code><br><code>/api/lesson-progress/</code></td><td>POST<br>GET</td><td>Students mark lessons complete and read their own progress. Repeated completion does not duplicate XP.</td></tr>
+              <tr><td><code>/api/lessons/{lesson_id}/complete/</code><br><code>/api/lesson-progress/</code></td><td>POST<br>GET</td><td>Students, Tutors, and Admins mark lessons complete and read their own progress; optional <code>course_id</code> scopes progress to one course. Repeated completion does not duplicate XP.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/quizzes/</code><br><code>/api/quizzes/{quiz_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course staff author quizzes; enrolled learners read them.</td></tr>
               <tr><td><code>/api/quizzes/{quiz_id}/questions/</code><br><code>/api/questions/{question_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Question reads omit correct answers for students. Staff manage the questions.</td></tr>
               <tr><td><code>/api/questions/{question_id}/options/</code></td><td>PUT</td><td>Staff set answer choices and the correct answer. The answer key is not directly selectable by client keys.</td></tr>
@@ -395,7 +395,14 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/discussions/{discussion_id}/posts/</code><br><code>/api/posts/{post_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Participants post and reply; authors or course staff can edit and delete.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/comments/</code><br><code>/api/comments/{comment_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Enrolled students comment on lessons; authors or course staff can moderate.</td></tr>
               <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Tutors/Admins issue manually after every course lesson is complete.</td></tr>
+              <tr><td><code>/api/admin/certificates/</code></td><td>GET</td><td>Admin-only paginated certificate directory and UUID verification; revocation is not supported by the current schema.</td></tr>
+              <tr><td><code>/api/admin/users/</code></td><td>GET</td><td>Admin-only profile directory with role/search filters and bounded pagination.</td></tr>
               <tr><td><code>/api/xp/</code></td><td>GET</td><td>Students see their own XP events and total points.</td></tr>
+              <tr><td><code>/api/xp/settings/</code></td><td>GET, PUT</td><td>Admins manage XP awarded for lesson/course completion, forum posts, and lesson comments.</td></tr>
+              <tr><td><code>/api/analytics/admin/</code></td><td>GET</td><td>Platform-wide aggregate totals and monthly activity.</td></tr>
+              <tr><td><code>/api/analytics/admin/at-risk-learners/</code></td><td>GET</td><td>Expired/expiring enrollments, learner inactivity, low progress, and learner/instructor follow-up details.</td></tr>
+              <tr><td><code>/api/analytics/admin/courses/</code></td><td>GET</td><td>Course completion, learner progress, quiz performance, pending submissions, forum engagement, and ratings.</td></tr>
+              <tr><td><code>/api/analytics/admin/pending-work/</code></td><td>GET</td><td>Oldest ungraded submissions with priority and identifiers for the existing grading action.</td></tr>
               <tr><td><code>/api/tutor/students/</code></td><td>GET</td><td>Tutors list students enrolled in their courses; Admins can view all enrollments.</td></tr>
             </tbody>
           </table>
@@ -485,6 +492,11 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td>Lesson comment</td><td><code>id, description, user_id, lesson_id, upload_url, created_at, updated_at</code></td></tr>
               <tr><td>Student analytics</td><td><code>courses_enrolled, courses_completed, course_progress[], lessons_completed, quiz_attempts, quizzes_passed, quiz_accuracy_percent, xp_total, certificates[]</code></td></tr>
               <tr><td>Tutor analytics</td><td><code>courses_managed, students_enrolled, course_metrics[]</code>; each metric has course data, enrollment/completion counts, and <code>average_progress_percent</code>.</td></tr>
+              <tr><td>Admin analytics</td><td><code>statistics</code> contains aggregate users, courses, enrollments, learning, community, and rating totals; <code>analytics.monthly_activity[]</code> contains the last 12 months of user, enrollment, quiz, and certificate counts.</td></tr>
+              <tr><td>Admin at-risk learners</td><td><code>total, limit, inactive_days</code>; <code>results[]</code> includes learner/course/enrollment IDs, risk reason, progress, last activity, expiry, and learner/instructor contact.</td></tr>
+              <tr><td>Admin course health</td><td><code>total, limit</code>; <code>results[]</code> includes enrollment/completion, lesson progress, quiz, pending-submission, forum, rating, and instructor metrics.</td></tr>
+              <tr><td>Admin pending work</td><td><code>total, limit</code>; <code>results[]</code> includes submission/learner/course/module IDs, waiting time, priority, and instructor contact.</td></tr>
+              <tr><td>XP settings</td><td><code>results[]</code>: <code>action, points</code>; Admin-only, with values from 0 to 10,000 points.</td></tr>
             </tbody>
           </table>
         </div>
@@ -498,13 +510,17 @@ if (signedOut.error) throw signedOut.error;</code></pre>
 }</code></pre>
         </div>
         <p class="note"><strong>Uploads:</strong> Profile images are public; course resources are private and accessed through short-lived signed URLs after course authorization. The API accepts file bytes but never exposes service-role credentials. Store a resource <code>path</code> in lesson <code>content_url</code> or notes, then request a fresh signed URL when displaying it. Lesson XP is granted once at completion; quiz XP is granted once on first pass. Certificates are manual, not automatic.</p>
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><span class="method method-put">PUT</span><code>/api/xp/settings/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Admins read and update the XP points for lesson completion (default 5), course completion (20), forum posts/replies (2), and lesson comments (2). Send a <code>settings</code> object containing all four keys with integer values from 0 to 10,000; zero disables that reward. New actions use updated values; past awards are not recalculated. Quiz and assignment-review XP retain their existing settings.</p>
+        </article>
       </section>
 
       <section class="section" id="analytics">
         <div class="section-heading">
           <div>
             <div class="eyebrow">LEARNING INSIGHTS</div>
-            <h2>Student & tutor analytics</h2>
+            <h2>Learning & administrator analytics</h2>
           </div>
           <span class="section-number">07</span>
         </div>
@@ -515,6 +531,22 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/tutor/</code><span class="auth-badge auth-required">Tutor or Admin</span></div>
           <p>Tutors see their assigned courses; Admins see all courses. Per-course metrics include enrolled learners, learners who completed every lesson, and average lesson completion. Empty datasets return zeroes.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Returns platform-wide aggregate statistics and monthly activity for the current and previous 11 months. Includes user roles, course statuses, enrollments, learning activity, quiz pass rate, XP, certificates, forum activity, and course ratings. The endpoint returns aggregates only, not profile records.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/at-risk-learners/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Returns latest enrollments that are expired, expire within 7 days, inactive for the configurable 14-day default, or below 25% progress after 7 days. Includes learner/instructor contacts, progress, last activity, expiry, and IDs for follow-up. Supports <code>limit=1..500</code>, <code>offset=0..100000</code>, and <code>inactive_days=1..90</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/courses/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Returns course health metrics: active, completed, and expired enrollments; completion and progress rates; quiz pass rate; pending submissions; forum engagement; ratings; and instructor contact. Supports <code>limit=1..500</code> and <code>offset=0..100000</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/pending-work/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Lists ungraded assignment submissions oldest-first, with learner/course/module IDs, wait days, instructor contact, and priority (<code>due</code> after 3 days; <code>urgent</code> after 7). Use the returned <code>submission_id</code> with <code>PATCH /api/assignment-submissions/{id}/</code>. Supports <code>limit=1..500</code> and <code>offset=0..100000</code>.</p>
         </article>
       </section>
 
@@ -580,7 +612,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/analytics/student/ -Headers $headers
           </div>
           <span class="section-number">10</span>
         </div>
-        <p>Course content, weekly plans, enrollment deadlines and retakes, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, and role-scoped analytics are implemented. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
+        <p>Course content, weekly plans, enrollment deadlines and retakes, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, bounded Admin user/certificate reads, and role-scoped analytics are implemented. The LMS API does not yet persist audit events or support certificate revocation. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
       </section>
 
       <footer class="api-footer">

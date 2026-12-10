@@ -9,7 +9,7 @@ This Django API uses Supabase Auth for identity and Supabase PostgREST for data.
 3. Install dependencies with `python -m pip install -r requirements.txt`.
 4. Run `run_api.bat`. It creates `.env` from `.env.example` if needed, checks dependencies, and starts the local server. Review `.env` for your Supabase URL and anon/publishable key. Never expose a service-role key.
 
-Open `http://127.0.0.1:8000/` for the API index or `http://127.0.0.1:8000/api/docs/` for the styled HTML/CSS API reference. See [API.md](API.md) for the text reference and smoke tests.
+By default, the API listens on `http://127.0.0.1:8002/` to avoid conflicts with other local services. Set `LMS_API_PORT` in `.env` to override the port. Open the API index at `http://127.0.0.1:8002/` or the styled reference at `http://127.0.0.1:8002/api/docs/`. See [API.md](API.md) for the text reference and smoke tests.
 
 ## Deploy to Vercel
 
