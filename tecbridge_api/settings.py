@@ -102,6 +102,28 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
+if DEBUG:
+    INSTALLED_APPS.append('debug_toolbar')
+    MIDDLEWARE.insert(2, 'debug_toolbar.middleware.DebugToolbarMiddleware')
+    MIDDLEWARE.insert(3, 'lms_api.performance.ApiPerformanceMiddleware')
+    INTERNAL_IPS = ['127.0.0.1']
+    LOGGING = {
+        'version': 1,
+        'disable_existing_loggers': False,
+        'handlers': {
+            'api_performance_console': {
+                'class': 'logging.StreamHandler',
+            },
+        },
+        'loggers': {
+            'lms_api.performance': {
+                'handlers': ['api_performance_console'],
+                'level': 'INFO',
+                'propagate': False,
+            },
+        },
+    }
+
 ROOT_URLCONF = 'tecbridge_api.urls'
 
 TEMPLATES = [

@@ -394,7 +394,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/courses/{course_id}/forum/</code><br><code>/api/forums/{forum_id}/discussions/</code></td><td>GET, POST<br>GET, POST</td><td>Every course has an automatically created forum. Discussions start empty; course participants may create them and contribute.</td></tr>
               <tr><td><code>/api/discussions/{discussion_id}/posts/</code><br><code>/api/posts/{post_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Participants post and reply; authors or course staff can edit and delete.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/comments/</code><br><code>/api/comments/{comment_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Enrolled students comment on lessons; authors or course staff can moderate.</td></tr>
-              <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Tutors/Admins issue manually after every course lesson is complete.</td></tr>
+              <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Courses offering certificates automatically issue one after every lesson is complete; Tutors/Admins can also issue certificates for completed courses.</td></tr>
               <tr><td><code>/api/admin/certificates/</code></td><td>GET</td><td>Admin-only paginated certificate directory and UUID verification; revocation is not supported by the current schema.</td></tr>
               <tr><td><code>/api/admin/users/</code></td><td>GET</td><td>Admin-only profile directory with role/search filters and bounded pagination.</td></tr>
               <tr><td><code>/api/xp/</code></td><td>GET</td><td>Students see their own XP events and total points.</td></tr>
@@ -469,6 +469,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
             </tbody>
           </table>
         </div>
+        <p class="note"><strong>Course certificates:</strong> Course create/update accepts <code>certificate</code> and <code>certificate_template</code> (`dark-gold-achievement`, `classic-completion`, `blue-achievement`, `navy-excellence`, or `green-achievement`). Enabled courses issue certificates automatically after learners complete every lesson.</p>
         <p class="note"><strong>Update fields:</strong> Module: <code>title, description, position</code>; lesson: <code>title, position, type, notes, content_url, xp_value</code>; quiz: <code>objectives, xp_value</code>; question: <code>question, question_no</code>; assignment: <code>questions, total_score</code>; discussion: <code>title</code>; post: <code>body</code>; comment: <code>description, upload_url</code>. PATCH accepts one or more listed fields. Delete returns <code>{"deleted":true}</code>.</p>
         <p class="note"><strong>Profile scope:</strong> <code>GET /api/me/</code> reads the caller profile. The profile-image upload route updates only the caller's avatar; other profile editing, account/role administration, and Django login/signup are not available through this API.</p>
         <h3>Read models</h3>
@@ -476,7 +477,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
           <table>
             <thead><tr><th>Resource</th><th>Fields returned</th></tr></thead>
             <tbody>
-              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, outcomes, requirements, thumbnail_url, certificate, timeframe_days, weekly_plan, created_at, updated_at</code></td></tr>
+              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, outcomes, requirements, thumbnail_url, certificate, certificate_template, timeframe_days, weekly_plan, created_at, updated_at</code></td></tr>
               <tr><td>Public course instructor</td><td><code>id, first_name, second_name, avatar, country, socials, bio</code> (no email or phone)</td></tr>
               <tr><td>Tutor student enrollments</td><td><code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code>; scoped to tutor-owned courses, or all courses for Admin.</td></tr>
               <tr><td><code>GET /api/me/</code></td><td><code>profile</code>: <code>id, first_name, second_name, email, phone, country, socials, role, avatar, bio</code></td></tr>

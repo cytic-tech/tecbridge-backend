@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta
 from functools import wraps
 from json import JSONDecodeError
+from time import perf_counter
 from uuid import UUID, uuid4
 
 from django.http import HttpRequest, JsonResponse
@@ -14,6 +15,7 @@ from postgrest.exceptions import APIError
 from storage3.exceptions import StorageApiError
 from supabase_auth.errors import AuthApiError
 
+from .performance import record_supabase_auth_time
 from .supabase_client import SupabaseConfigurationError, get_supabase_client
 
 logger = logging.getLogger(__name__)
@@ -21,6 +23,7 @@ logger = logging.getLogger(__name__)
 COURSE_FIELDS = (
     'id,title,slug,summary,description,level,instructor_id,status,'
     'category_id,price,currency,outcomes,requirements,thumbnail_url,certificate,'
+    'certificate_template,'
     'timeframe_days,weekly_plan,created_at,updated_at'
 )
 PROFILE_FIELDS = (
@@ -32,9 +35,16 @@ COURSE_LEVELS = {'General', 'Fundamental', 'Intermediate', 'Advanced'}
 TUTOR_COURSE_FIELDS = {
     'title', 'slug', 'summary', 'description', 'level', 'category_id',
     'price', 'currency', 'status', 'outcomes', 'requirements', 'thumbnail_url', 'certificate',
-    'timeframe_days', 'weekly_plan',
+    'certificate_template', 'timeframe_days', 'weekly_plan',
 }
 ADMIN_COURSE_FIELDS = TUTOR_COURSE_FIELDS | {'instructor_id'}
+COURSE_CERTIFICATE_TEMPLATES = {
+    'dark-gold-achievement',
+    'classic-completion',
+    'blue-achievement',
+    'navy-excellence',
+    'green-achievement',
+}
 
 
 class ApiProblem(Exception):
@@ -137,10 +147,12 @@ def api_root(request):
             {'method': 'GET, POST', 'path': '/api/quizzes/{quiz_id}/questions/'},
             {'method': 'PATCH, DELETE', 'path': '/api/questions/{question_id}/'},
             {'method': 'PUT', 'path': '/api/questions/{question_id}/options/'},
+            {'method': 'POST', 'path': '/api/quizzes/{quiz_id}/attempts/start/'},
             {'method': 'GET, POST', 'path': '/api/quizzes/{quiz_id}/attempts/'},
             {'method': 'GET, POST', 'path': '/api/modules/{module_id}/assignments/'},
             {'method': 'GET, PATCH, DELETE', 'path': '/api/assignments/{assignment_id}/'},
             {'method': 'GET, POST', 'path': '/api/assignments/{assignment_id}/submissions/'},
+            {'method': 'GET', 'path': '/api/assignment-submissions/{submission_id}/download/'},
             {'method': 'PATCH', 'path': '/api/assignment-submissions/{submission_id}/'},
             {'method': 'GET, POST', 'path': '/api/courses/{course_id}/forum/'},
             {'method': 'GET, POST', 'path': '/api/forums/{forum_id}/discussions/'},
@@ -153,6 +165,7 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/xp/'},
             {'method': 'GET, PUT', 'path': '/api/xp/settings/'},
             {'method': 'GET', 'path': '/api/analytics/student/'},
+            {'method': 'GET', 'path': '/api/analytics/student/classmates/'},
             {'method': 'GET', 'path': '/api/analytics/tutor/'},
             {'method': 'GET', 'path': '/api/analytics/admin/'},
             {'method': 'GET', 'path': '/api/analytics/admin/at-risk-learners/'},
@@ -260,7 +273,11 @@ def _token(request: HttpRequest) -> str:
 def _authenticated_user(request: HttpRequest):
     token = _token(request)
     client = get_supabase_client(token)
-    auth_user = client.auth.get_user(token).user
+    auth_started = perf_counter()
+    try:
+        auth_user = client.auth.get_user(token).user
+    finally:
+        record_supabase_auth_time((perf_counter() - auth_started) * 1000)
     if auth_user is None:
         raise ApiProblem(401, 'Invalid or expired access token.')
 
@@ -310,6 +327,14 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
         raise ApiProblem(400, 'status must be Draft, Published, or Cancelled.')
     if 'certificate' in payload and not isinstance(payload['certificate'], bool):
         raise ApiProblem(400, 'certificate must be a boolean.')
+    if 'certificate_template' in payload and (
+        not isinstance(payload['certificate_template'], str)
+        or payload['certificate_template'] not in COURSE_CERTIFICATE_TEMPLATES
+    ):
+        raise ApiProblem(
+            400,
+            'certificate_template must be one of the supported certificate designs.',
+        )
     if 'timeframe_days' in payload and (
         not isinstance(payload['timeframe_days'], int)
         or isinstance(payload['timeframe_days'], bool)
@@ -466,7 +491,16 @@ def courses(request):
             client = get_supabase_client()
             profile = None
         query = client.table('course').select(COURSE_FIELDS)
-        if str((profile or {}).get('role', '')).strip().lower() != 'admin':
+        role = str((profile or {}).get('role', '')).strip().lower()
+        if role == 'tutor':
+            query = query.eq('instructor_id', profile['id'])
+            requested_statuses = request.GET.get('status')
+            if requested_statuses is not None:
+                statuses = requested_statuses.split('|')
+                if not statuses or any(status not in COURSE_STATUSES for status in statuses):
+                    raise ApiProblem(400, 'status must contain valid course statuses.')
+                query = query.in_('status', list(dict.fromkeys(statuses)))
+        elif role != 'admin':
             query = query.eq('status', 'Published')
         response = query.order('created_at', desc=True).limit(50).execute()
         results = _attach_course_rating_summaries(client, response.data)

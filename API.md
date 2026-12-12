@@ -1,11 +1,10 @@
 # Techbridge LMS API
-
 Detailed reference for the Django API backed by Supabase. The visually styled version is served at `/api/docs/` by `lms_api/templates/lms_api/api_docs.html` and `lms_api/static/lms_api/api_docs.css`. The API covers course content, progress, quizzes, assignments, community features, certificates, XP, and student, tutor, and admin analytics.
 
 ## 1. Start locally
 
-1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, `20261127072000_course_instructor_bio.sql` adds the public instructor bio field, `20261130001500_course_timetable_attempts.sql` adds course plans, enrollment attempts, deadlines, and task checklists, `20261130002000_course_ratings_and_general_level.sql` adds the General course level and enrolled-student star ratings, `20261130002500_course_rating_notes.sql` enables optional public notes on ratings, `20261203190000_tutor_course_learning_access.sql` permits Tutors to read private learning resources in published courses, `20261203191000_tutor_course_learner_enrollments.sql` permits Tutors to enroll and complete learner activities only in another Tutor's published course, `20261206142600_admin_course_learning.sql` permits Admins to enroll and complete learner activities in any published course, `20261206150000_admin_lms_analytics.sql` adds the privacy-preserving Admin statistics and activity analytics function, `20261209000000_admin_xp_rewards.sql` adds Admin-managed XP reward values and awards for lesson/course completion, forum posts, and lesson comments, `20261209010000_admin_analytics_followup.sql` adds Admin-only at-risk learner, course health, and pending submission analytics, and `20261210000000_admin_user_directory.sql` permits Admins to read bounded user profiles. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
-2. Double-click `run_api.bat`, or run it from Command Prompt. On first run it creates `.env` from `.env.example`. Check that `.env` has the correct `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
+1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, `20261127072000_course_instructor_bio.sql` adds the public instructor bio field, `20261130001500_course_timetable_attempts.sql` adds course plans, enrollment attempts, deadlines, and task checklists, `20261130002000_course_ratings_and_general_level.sql` adds the General course level and enrolled-student star ratings, `20261130002500_course_rating_notes.sql` enables optional public notes on ratings, `20261203190000_tutor_course_learning_access.sql` permits Tutors to read private learning resources in published courses, `20261203191000_tutor_course_learner_enrollments.sql` permits Tutors to enroll and complete learner activities only in another Tutor's published course, `20261206142600_admin_course_learning.sql` permits Admins to enroll and complete learner activities in any published course, `20261206150000_admin_lms_analytics.sql` adds the privacy-preserving Admin statistics and activity analytics function, `20261209000000_admin_xp_rewards.sql` adds Admin-managed XP reward values and awards for lesson/course completion, forum posts, and lesson comments, `20261209010000_admin_analytics_followup.sql` adds Admin-only at-risk learner, course health, and pending submission analytics, `20261210000000_admin_user_directory.sql` permits Admins to read bounded user profiles, `20261212000000_student_classmates.sql` adds student-only classmate/leaderboard data, `20261213000000_analytics_aggregation.sql` adds scoped student/tutor analytics aggregations used to reduce API round trips, and `20261214000000_tutor_assessments.sql` adds titled tutor-created assessments, database-enforced timed quiz sessions, and private assignment submission storage. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
+2. Install local development dependencies with `.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`. Double-click `run_api.bat`, or run it from Command Prompt. On first run it creates `.env` from `.env.example`. Check that `.env` has the correct `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
 3. The batch file checks the Django setup and starts the server at `http://127.0.0.1:8002` by default. Change `LMS_API_PORT` in `.env` if that port is in use. It sets `DJANGO_DEBUG=true` for local development and creates a temporary Django secret if the example placeholder is unchanged.
 4. Open another terminal or an API client to send requests. Press Ctrl+C in the server window to stop it.
 
@@ -13,10 +12,12 @@ The batch file uses the existing `.venv\Scripts\python.exe`. If it is missing, o
 
 ```bat
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
 Use Python 3.12 or newer. `.env` is ignored by Git; do not commit it. The API only needs Supabase's anon/publishable key, never the service-role key.
+
+With `DJANGO_DEBUG=true`, the Django Debug Toolbar is enabled for local HTML responses. Its SQL panel shows Django's SQLite activity, not Supabase queries. API requests also log `API PERF` summaries and return debug-only timing headers with Django SQL query count/time, total request time, Supabase Auth validation time, PostgREST call count/time, remaining request time outside those calls, and slowest operation. Never enable debug mode in deployment.
 
 ## 2. Base URL and formats
 
@@ -227,6 +228,8 @@ Creates a course. The authenticated profile must have the `Tutor` or `Admin` rol
 | `outcomes` | array of strings | Optional learning outcomes; defaults to `[]` |
 | `requirements` | array of strings | Optional course requirements; defaults to `[]` |
 | `thumbnail_url` | string or `null` | Optional public image URL; maximum 2048 characters. Tutors can upload one after creating the course. |
+| `certificate` | boolean | Optional; enables automatic certificate issuance after every course lesson is completed; defaults to `false` |
+| `certificate_template` | string | Optional certificate design: `dark-gold-achievement`, `classic-completion`, `blue-achievement`, `navy-excellence`, or `green-achievement`; defaults to `classic-completion` |
 | `timeframe_days` | integer | Optional; 1–3650 days, defaults to 30. Unfinished learners get one additional period of equal length. |
 | `weekly_plan` | array | Optional weekly plan; each item contains sequential `week_number`, non-empty `title` and `focus`, and `tasks` (each task has a unique UUID `id` and non-empty `title`). A task may also include `module_id`, or both `module_id` and `lesson_id`; references must belong to this course and the lesson must belong to the selected module. Set curriculum links using `PATCH` after creating the course and curriculum. |
 | `instructor_id` | UUID | Admin only; defaults to the admin's profile ID |
@@ -313,7 +316,7 @@ Returns the instructor for a published course. The public response includes only
 
 ### `PATCH /courses/{course_id}/`
 
-Updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`.
+Updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`. Set `certificate` and `certificate_template` per course; when enabled, the database issues a certificate automatically once the learner completes every lesson.
 
 **Authentication:** tutor or admin.
 
@@ -505,7 +508,7 @@ Invoke-RestMethod -Method Post `
   -Body $body
 ```
 
-For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it.
+For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Apply `20261215000000_course_certificate_template.sql` to persist each course's selected certificate design.
 
 ## 7. Learning content and assessments
 
@@ -531,9 +534,10 @@ The routes below use bearer authentication unless marked public. Tutors can muta
 | `/quizzes/{quiz_id}/questions/` | GET, POST | Students receive choices without answer keys; course staff author questions. |
 | `/questions/{question_id}/` | PATCH, DELETE | Course staff only. |
 | `/questions/{question_id}/options/` | PUT | Course staff set answer choices and the correct answer. |
+| `/quizzes/{quiz_id}/attempts/start/` | POST | Enrolled learners create a server-timed attempt session. |
 | `/quizzes/{quiz_id}/attempts/` | GET, POST | Enrolled learners submit answers and view their own attempts; course staff view course attempts. |
 
-Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text`, `Pdf`, or `PPT`), with optional `notes`, `content_url`, and non-negative `xp_value`. Quiz questions require `question` and positive `question_no`. Set options with `{"answers":["A","B"],"correct_answer":"A"}`. Enrolled learners submit `{"answers":{"QUESTION_UUID":"A"}}`. The server grades attempts and marks a score of at least **50%** as passed; clients cannot choose the pass mark or access correct answers. A passed quiz awards its configured XP once per learner and quiz. Lesson XP is granted once on first completion.
+Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text`, `Pdf`, or `PPT`), with optional `notes`, `content_url`, and non-negative `xp_value`. Tutors place quizzes on a course lesson; each quiz has a title, objectives, a 1–240 minute limit, and XP value. Quiz questions require `question` and positive `question_no`; set options with `{"answers":["A","B"],"correct_answer":"A"}`. Enrolled learners start through `/quizzes/{quiz_id}/attempts/start/`, then submit `{"attempt_session_id":"SESSION_UUID","answers":{"QUESTION_UUID":"A"}}`. The server enforces the recorded duration, grades immediately, and marks a score of at least **50%** as passed; clients cannot choose the pass mark or access correct answers. A passed quiz awards its configured XP once per learner and quiz. Lesson XP is granted once on first completion.
 
 ## 8. Assignments, community, and certificates
 
@@ -541,7 +545,8 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | --- | --- | --- |
 | `/modules/{module_id}/assignments/` | GET, POST | Course participants read; course staff create assignments. |
 | `/assignments/{assignment_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
-| `/assignments/{assignment_id}/submissions/` | GET, POST | Enrolled learners submit/view their own uploads; staff view all submissions. |
+| `/assignments/{assignment_id}/submissions/` | GET, POST | Enrolled learners upload/view their own files; staff view all submissions. |
+| `/assignment-submissions/{submission_id}/download/` | GET | Submission owner or course staff receive a short-lived signed file URL. |
 | `/assignment-submissions/{submission_id}/` | PATCH | Course staff set score and XP; scores cannot exceed `total_score`. |
 | `/courses/{course_id}/forum/` | GET, POST | Participants read; course staff create the course forum. |
 | `/forums/{forum_id}/discussions/` | GET, POST | Enrolled students, course staff, and Tutors learning from published courses participate. |
@@ -553,13 +558,14 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/certificates/` | GET, POST | Students list their own; staff list and manually issue certificates. |
 | `/xp/` | GET | Student, Tutor, or Admin's own XP events and total points. |
 | `/xp/settings/` | GET, PUT | Admin reads and updates XP rewards for lesson completion, course completion, forum posts, and lesson comments. |
+| `/analytics/student/classmates/` | GET | Student sees class members and a course leaderboard for courses they share. |
 | `/analytics/admin/` | GET | Admin-only platform totals and 12-month user, enrollment, quiz, and certificate activity. |
 | `/analytics/admin/at-risk-learners/` | GET | Admin-only current enrollment risks, inactivity, progress, expiry, learner and instructor contact data. |
 | `/analytics/admin/courses/` | GET | Admin-only course health, learner progress, quiz outcomes, pending submissions, forum activity, and ratings. |
 | `/analytics/admin/pending-work/` | GET | Admin-only ungraded assignment submissions with wait time, priority, learner, course, and instructor IDs. |
 | `/uploads/profile-image/` | POST | Authenticated users upload their own public profile image. |
 
-Assignment submissions store a `upload_url` for an existing file. Profile and course-resource upload routes accept file bytes directly; course resources are private and accessed through short-lived signed URLs. Staff grading accepts `score` and optional `xp_value`; XP changes are recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
+Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts `score` and optional `xp_value`; XP changes are recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
 
 Store the resource upload response's `path` in a lesson's `content_url` or notes JSON. Do not persist the temporary `signed_url`; request a fresh URL from `/modules/{module_id}/resources/signed-url/` when the file is displayed.
 
@@ -583,16 +589,18 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `POST /modules/{id}/lessons/` (course staff) | `title`, `position`, and `type` required; optional `notes` object, `content_url` string/null (max 2048 chars), `xp_value` integer >= 0 (default 0) | `lesson` with the lesson fields above |
 | `POST /lessons/{id}/complete/` (Student) | Empty body only | `progress` object with `id`, `user_id`, `lesson_id`, `completed_at` |
 | `GET /lesson-progress/` (Student) | None | `results[]`: `id`, `user_id`, `lesson_id`, `completed_at` |
-| `GET /lessons/{id}/quizzes/` | None | `results[]`: `id`, `objectives`, `lesson_id`, `xp_value`, `created_at`, `updated_at` |
-| `POST /lessons/{id}/quizzes/` (course staff) | `objectives` required; `xp_value` integer >= 0 (default 0) | `quiz` with the quiz fields above |
+| `GET /lessons/{id}/quizzes/` | None | `results[]`: `id`, `title`, `objectives`, `lesson_id`, `xp_value`, `duration_minutes`, `created_at`, `updated_at` |
+| `POST /lessons/{id}/quizzes/` (course staff) | `title`, `objectives`; `duration_minutes` integer 1–240 (default 10); `xp_value` integer >= 0 (default 0) | `quiz` with the quiz fields above |
 | `POST /quizzes/{id}/questions/` (course staff) | `question` non-empty; `question_no` integer >= 1 | `question`: `id`, `question`, `quizzes_id`, `question_no` |
 | `GET /quizzes/{id}/questions/` | None; answer key is omitted for learners | `results[]`: `id`, `question`, `question_no`, `answers`, `correct_answer` (`null` for learners) |
 | `PUT /questions/{id}/options/` (course staff) | `answers`: non-empty array of non-empty strings; `correct_answer`: one exact member of `answers` | `options`: `id`, `question_id`, `answers` (never returns `correct_answer`) |
-| `POST /quizzes/{id}/attempts/` (Student) | `answers`: non-empty object mapping each question UUID to a selected answer string | `attempt`: `id`, `user_id`, `score`, `is_passed`, `quiz_id`, `taken_at`, `total_qns`, `created_at`, `updated_at` |
+| `POST /quizzes/{id}/attempts/start/` (enrolled learner) | Empty body | `attempt_session`: `id`, `started_at`, `duration_minutes` |
+| `POST /quizzes/{id}/attempts/` (enrolled learner) | `attempt_session_id`; `answers`: object mapping question UUIDs to selected answer strings (may be empty when time expires) | `attempt`: `id`, `user_id`, `score`, `is_passed`, `quiz_id`, `taken_at`, `total_qns`, `created_at`, `updated_at` |
 | `GET /quizzes/{id}/attempts/` | None; students see their own, staff see course attempts | `results[]` with the attempt fields above |
-| `POST /modules/{id}/assignments/` (course staff) | `questions` required; optional `total_score` integer >= 0 or `null` | `assignment`: `id`, `questions`, `module_id`, `total_score` |
-| `POST /assignments/{id}/submissions/` (enrolled learner) | `upload_url` required, non-empty, max 2048 chars | `submission`: `id`, `upload_url`, `user_id`, `module_id`, `xp_value`, `score`, `created_at`, `updated_at`, `assignment_id` |
+| `POST /modules/{id}/assignments/` (course staff) | `title`, `questions` (instructions); optional `total_score` integer >= 0 or `null` | `assignment`: `id`, `title`, `questions`, `module_id`, `total_score` |
+| `POST /assignments/{id}/submissions/` (enrolled learner) | `file` multipart upload (100 MB maximum; PDF, Office, text, JPEG, PNG, or ZIP) | `submission`: `id`, `upload_url`, `user_id`, `module_id`, `xp_value`, `score`, `created_at`, `updated_at`, `assignment_id` |
 | `GET /assignments/{id}/submissions/` | None; learners see their own, staff see all for that assignment | `results[]` with the submission fields above |
+| `GET /assignment-submissions/{id}/download/` | Submission owner or course staff | `download_url` (signed URL) and `expires_in` |
 | `PATCH /assignment-submissions/{id}/` (course staff) | At least one of `score` (integer >= 0) or `xp_value` (integer >= 0); score cannot exceed the assignment's `total_score` | `submission` with the submission fields above |
 | `POST /courses/{id}/forum/` (course staff) | Empty body only | `forum`: `id`, `course_id`, `created_at`, `updated_at` |
 | `POST /forums/{id}/discussions/` (participant) | `title` required | `discussion`: `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by` |
@@ -609,7 +617,7 @@ For `PATCH`/`DELETE` resource routes, the detail route table above lists the sup
 
 #### Content update fields
 
-`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `objectives`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `questions`, `total_score`. The corresponding fields can be set independently; an empty object is rejected.
+`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `title`, `objectives`, `duration_minutes`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `title`, `questions`, `total_score`. The corresponding fields can be set independently; an empty object is rejected.
 
 #### Community update fields
 
@@ -627,8 +635,8 @@ The endpoint limits are intentional: categories 100; course list 50; modules 100
 | `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `status`, `starts_at`, `attempt_number`, `weekly_plan` (released weeks), `weekly_plan_total_weeks`, `completed_task_ids`, `original_deadline_at`, `expires_at` |
 | `GET /modules/{id}/`, module list | `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`; detail wrapper is `module` |
 | `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`; detail wrapper is `lesson` |
-| `GET /quizzes/{id}/`, quiz list | `id`, `objectives`, `lesson_id`, `xp_value`, `created_at`, `updated_at`; detail wrapper is `quiz` |
-| `GET /assignments/{id}/`, assignment list | `id`, `questions`, `module_id`, `total_score`; detail wrapper is `assignment` |
+| `GET /quizzes/{id}/`, quiz list | `id`, `title`, `objectives`, `lesson_id`, `xp_value`, `duration_minutes`, `created_at`, `updated_at`; detail wrapper is `quiz` |
+| `GET /assignments/{id}/`, assignment list | `id`, `title`, `questions`, `module_id`, `total_score`; detail wrapper is `assignment` |
 | `GET /courses/{id}/forum/` | `forum`: `id`, `course_id`, `created_at`, `updated_at`; returns `null` if no forum exists |
 | `GET /forums/{id}/discussions/`, discussion detail | `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by`; list wrapper is `results`, detail wrapper is `discussion` |
 | `GET /discussions/{id}/posts/` | `results[]`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |
@@ -664,6 +672,10 @@ Admins configure the XP policy through `GET /xp/settings/` and `PUT /xp/settings
 ### `GET /analytics/student/`
 
 Student, Tutor, or Admin. Returns the caller's enrollment and completed-course counts, per-course lesson completion totals and percentage, quiz attempts/passes/accuracy, XP total, and issued certificates. A course is completed when all its lessons are marked complete. Quiz accuracy is total correct answers divided by total questions across attempts. No other user's information is returned.
+
+### `GET /analytics/student/classmates/`
+
+Student-only. Returns course groups for the caller's latest active or completed enrollments. Each group lists students whose latest enrollment in that same course is active or completed, including the caller. Members are ranked by their total earned XP; only each classmate's name, avatar, XP total, rank, and whether the row is the caller are returned. Expired, incomplete enrollments are excluded.
 
 ### `GET /analytics/tutor/`
 

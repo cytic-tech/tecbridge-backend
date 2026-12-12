@@ -10,6 +10,7 @@ from django.utils import timezone
 from .supabase_client import get_supabase_client
 from .views import (
     ApiProblem,
+    TUTOR_COURSE_FIELDS,
     _is_course_rating_eligible,
     _validate_course_fields,
     _validate_course_rating,
@@ -67,6 +68,57 @@ class FakePostgrestQuery:
 
 
 class LmsApiTests(TestCase):
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_student_classmates_returns_course_members(self, authenticated_user):
+        client = MagicMock()
+        courses = [{
+            'course_id': str(uuid4()),
+            'course_title': 'Python Basics',
+            'members': [{
+                'user_id': str(uuid4()),
+                'full_name': 'Alex Student',
+                'avatar': None,
+                'xp_total': 25,
+                'rank': 1,
+                'is_me': True,
+            }],
+        }]
+        client.rpc.return_value.execute.return_value.data = {'courses': courses}
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Student'},
+        )
+
+        response = self.client.get('/api/analytics/student/classmates/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'courses': courses})
+        client.rpc.assert_called_once_with('get_student_classmates')
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_student_classmates_rejects_non_students(self, authenticated_user):
+        client = MagicMock()
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
+
+        response = self.client.get('/api/analytics/student/classmates/')
+
+        self.assertEqual(response.status_code, 403)
+        client.rpc.assert_not_called()
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_student_classmates_reports_invalid_database_response(self, authenticated_user):
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = []
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Student'})
+
+        response = self.client.get('/api/analytics/student/classmates/')
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(
+            response.json(),
+            {'error': 'Classmate information could not be loaded.'},
+        )
+
     @patch('lms_api.workflow_views._authenticated_user')
     def test_lesson_progress_can_be_scoped_to_one_course(self, authenticated_user):
         user_id, course_id = str(uuid4()), str(uuid4())
@@ -233,6 +285,33 @@ class LmsApiTests(TestCase):
             )
         self.assertEqual(error.exception.status, 400)
         self.assertEqual(error.exception.message, 'certificate must be a boolean.')
+
+    def test_course_certificate_template_accepts_only_supported_designs(self):
+        supported_templates = {
+            'dark-gold-achievement',
+            'classic-completion',
+            'blue-achievement',
+            'navy-excellence',
+            'green-achievement',
+        }
+        for template in supported_templates:
+            with self.subTest(template=template):
+                self.assertEqual(
+                    _validate_course_fields(
+                        {'certificate_template': template},
+                        TUTOR_COURSE_FIELDS,
+                    ),
+                    {'certificate_template': template},
+                )
+
+        for template in (None, '', 'unknown-design', True, [], {}):
+            with self.subTest(template=template):
+                with self.assertRaises(ApiProblem) as error:
+                    _validate_course_fields(
+                        {'certificate_template': template},
+                        TUTOR_COURSE_FIELDS,
+                    )
+                self.assertEqual(error.exception.status, 400)
 
     def test_course_timeframe_must_be_a_bounded_integer(self):
         self.assertEqual(
@@ -541,6 +620,93 @@ class LmsApiTests(TestCase):
             }],
         })
         certificate_query.range.assert_called_once_with(20, 29)
+
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_staff_certificate_issue_returns_existing_auto_issued_certificate(
+        self,
+        authenticated_user,
+        require_course_staff,
+    ):
+        user_id, course_id = str(uuid4()), str(uuid4())
+        certificate = {
+            'id': str(uuid4()),
+            'user_id': user_id,
+            'course_id': course_id,
+            'issued_at': '2026-12-01T10:00:00+00:00',
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = True
+        upsert_query = MagicMock()
+        upsert_query.upsert.return_value = upsert_query
+        upsert_query.select.return_value = upsert_query
+        upsert_query.execute.return_value = SimpleNamespace(data=[])
+        existing_query = MagicMock()
+        existing_query.select.return_value = existing_query
+        existing_query.eq.return_value = existing_query
+        existing_query.maybe_single.return_value = existing_query
+        existing_query.execute.return_value = SimpleNamespace(data=certificate)
+        client.table.side_effect = [upsert_query, existing_query]
+        profile = {'id': str(uuid4()), 'role': 'Tutor'}
+        authenticated_user.return_value = (client, profile)
+
+        response = self.client.post(
+            '/api/certificates/',
+            data={'course_id': course_id, 'user_id': user_id},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'certificate': certificate})
+        require_course_staff.assert_called_once_with(client, profile, course_id)
+        upsert_query.upsert.assert_called_once_with(
+            {'course_id': course_id, 'user_id': user_id},
+            on_conflict='course_id,user_id',
+            ignore_duplicates=True,
+        )
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_student_can_retrieve_certificate_without_current_enrollment(self, authenticated_user):
+        user_id, course_id = str(uuid4()), str(uuid4())
+        certificate = {
+            'id': str(uuid4()),
+            'user_id': user_id,
+            'course_id': course_id,
+            'issued_at': '2026-12-01T10:00:00+00:00',
+        }
+        certificate_query = MagicMock()
+        certificate_query.select.return_value = certificate_query
+        certificate_query.eq.return_value = certificate_query
+        certificate_query.order.return_value = certificate_query
+        certificate_query.limit.return_value = certificate_query
+        certificate_query.range.return_value = certificate_query
+        certificate_query.execute.return_value = SimpleNamespace(data=[certificate])
+        course_query = MagicMock()
+        course_query.select.return_value = course_query
+        course_query.in_.return_value = course_query
+        course_query.limit.return_value = course_query
+        course_query.execute.return_value = SimpleNamespace(data=[{
+            'id': course_id,
+            'title': 'Networking Basics',
+            'slug': 'networking-basics',
+        }])
+        client = MagicMock()
+        client.table.side_effect = [certificate_query, course_query]
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+
+        response = self.client.get('/api/certificates/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            'results': [{
+                **certificate,
+                'course_title': 'Networking Basics',
+                'course_slug': 'networking-basics',
+            }],
+        })
+        client.table.assert_any_call('certificate')
+        client.table.assert_any_call('course')
 
     def test_api_docs_serves_styled_html(self):
         response = self.client.get('/api/docs/')
@@ -1035,6 +1201,43 @@ class LmsApiTests(TestCase):
         )
         self.assertTrue(all(course['avg_rating'] == 0 for course in results))
         client.table.return_value.select.return_value.eq.assert_not_called()
+
+    @patch('lms_api.views._authenticated_user')
+    def test_tutor_course_list_only_includes_owned_courses_and_requested_statuses(
+        self,
+        authenticated_user,
+    ):
+        tutor_id = str(uuid4())
+        courses = [
+            {'id': str(uuid4()), 'instructor_id': tutor_id, 'status': 'Draft'},
+        ]
+        course_query = MagicMock()
+        course_query.select.return_value = course_query
+        course_query.eq.return_value = course_query
+        course_query.in_.return_value = course_query
+        course_query.order.return_value = course_query
+        course_query.limit.return_value = course_query
+        course_query.execute.return_value = SimpleNamespace(data=courses)
+        client = MagicMock()
+        client.table.return_value = course_query
+        client.rpc.return_value.execute.return_value.data = []
+        authenticated_user.return_value = (
+            client,
+            {'id': tutor_id, 'role': 'Tutor'},
+        )
+
+        response = self.client.get(
+            '/api/courses/?status=Draft%7CPublished%7CCancelled',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['results'][0]['id'], courses[0]['id'])
+        course_query.eq.assert_called_once_with('instructor_id', tutor_id)
+        course_query.in_.assert_called_once_with(
+            'status',
+            ['Draft', 'Published', 'Cancelled'],
+        )
 
     @patch('lms_api.views.get_supabase_client')
     def test_public_course_list_remains_published_only(self, get_client):
@@ -1675,80 +1878,57 @@ class LmsApiTests(TestCase):
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_student_analytics_aggregates_only_the_callers_records(self, authenticated_user):
-        user_id, course_id = str(uuid4()), str(uuid4())
-        module_id, lesson_a, lesson_b = str(uuid4()), str(uuid4()), str(uuid4())
-        tables = {
-            'enrollment': [{
-                'id': str(uuid4()), 'user_id': user_id, 'course_id': course_id,
-                'created_at': '2026-11-25T10:00:00+00:00',
+        analytics = {
+            'courses_enrolled': 1,
+            'courses_completed': 0,
+            'course_progress': [{
+                'course': {'id': str(uuid4()), 'title': 'Python', 'slug': 'python'},
+                'completion_percent': 50,
+                'lessons_total': 2,
+                'lessons_completed': 1,
             }],
-            'course': [{'id': course_id, 'title': 'Python', 'slug': 'python'}],
-            'module': [{'id': module_id, 'course_id': course_id}],
-            'lesson': [
-                {'id': lesson_a, 'module_id': module_id},
-                {'id': lesson_b, 'module_id': module_id},
-            ],
-            'lesson_progress': [{
-                'user_id': user_id,
-                'lesson_id': lesson_a, 'completed_at': '2026-11-25T10:00:00+00:00',
-            }],
-            'quiz_table': [{
-                'user_id': user_id,
-                'id': str(uuid4()), 'score': 1, 'is_passed': True,
-                'total_qns': 2, 'taken_at': '2026-11-25T10:00:00+00:00',
-            }],
-            'xp_events': [{'user_id': user_id, 'points': 5}],
-            'certificate': [{
-                'user_id': user_id,
-                'id': str(uuid4()), 'course_id': course_id,
-                'issued_at': '2026-11-25T10:00:00+00:00',
-            }],
+            'lessons_completed': 1,
+            'quiz_attempts': 1,
+            'quizzes_passed': 1,
+            'quiz_accuracy_percent': 50,
+            'xp_total': 5,
+            'certificates': [{'id': str(uuid4())}],
+            'assignments_total': 3,
+            'assignments_completed': 1,
         }
-        client = SimpleNamespace(table=lambda table: FakePostgrestQuery(tables[table]))
+        user_id = str(uuid4())
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = analytics
         authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
 
         response = self.client.get('/api/analytics/student/')
 
         self.assertEqual(response.status_code, 200)
-        analytics = response.json()['analytics']
-        self.assertEqual(analytics['courses_enrolled'], 1)
-        self.assertEqual(analytics['course_progress'][0]['completion_percent'], 50)
-        self.assertEqual(analytics['quiz_accuracy_percent'], 50)
-        self.assertEqual(analytics['xp_total'], 5)
-        self.assertEqual(len(analytics['certificates']), 1)
+        self.assertEqual(response.json()['analytics'], analytics)
+        client.rpc.assert_called_once_with('get_student_lms_analytics')
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_tutor_analytics_reports_assigned_course_completion(self, authenticated_user):
-        tutor_id, student_id, course_id = str(uuid4()), str(uuid4()), str(uuid4())
-        module_id, lesson_a, lesson_b = str(uuid4()), str(uuid4()), str(uuid4())
-        tables = {
-            'course': [{
-                'id': course_id, 'title': 'Python', 'slug': 'python',
-                'instructor_id': tutor_id, 'status': 'Published',
+        analytics = {
+            'courses_managed': 1,
+            'students_enrolled': 1,
+            'course_metrics': [{
+                'course': {'id': str(uuid4()), 'title': 'Python', 'slug': 'python'},
+                'students_enrolled': 1,
+                'students_completed': 0,
+                'average_progress_percent': 50,
             }],
-            'module': [{'id': module_id, 'course_id': course_id}],
-            'lesson': [
-                {'id': lesson_a, 'module_id': module_id},
-                {'id': lesson_b, 'module_id': module_id},
-            ],
-            'lesson_progress': [{
-                'user_id': student_id,
-                'lesson_id': lesson_a,
-                'completed_at': '2026-11-25T10:00:00+00:00',
-            }],
-            'enrollment': [{'user_id': student_id, 'course_id': course_id}],
         }
-        client = SimpleNamespace(table=lambda table: FakePostgrestQuery(tables[table]))
+        tutor_id = str(uuid4())
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = analytics
         authenticated_user.return_value = (client, {'id': tutor_id, 'role': 'Tutor'})
 
         response = self.client.get('/api/analytics/tutor/')
 
         self.assertEqual(response.status_code, 200)
-        analytics = response.json()['analytics']
-        self.assertEqual(analytics['courses_managed'], 1)
-        self.assertEqual(analytics['students_enrolled'], 1)
-        self.assertEqual(analytics['course_metrics'][0]['students_completed'], 0)
-        self.assertEqual(analytics['course_metrics'][0]['average_progress_percent'], 50)
+        self.assertEqual(response.json()['analytics'], analytics)
+        client.rpc.assert_called_once_with('get_tutor_lms_analytics')
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_admin_analytics_returns_platform_statistics_and_trends(self, authenticated_user):
@@ -1972,7 +2152,12 @@ class LmsApiTests(TestCase):
         course_for_quiz,
         learner_or_staff,
     ):
-        user_id, quiz_id, question_id = str(uuid4()), str(uuid4()), str(uuid4())
+        user_id, quiz_id, question_id, session_id = (
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+        )
         attempt = {'id': str(uuid4()), 'score': 1, 'total_qns': 1, 'is_passed': True}
         client = MagicMock()
         client.rpc.return_value.execute.return_value.data = attempt
@@ -1982,7 +2167,10 @@ class LmsApiTests(TestCase):
 
         response = self.client.post(
             f'/api/quizzes/{quiz_id}/attempts/',
-            data={'answers': {question_id: 'A'}},
+            data={
+                'answers': {question_id: 'A'},
+                'attempt_session_id': session_id,
+            },
             content_type='application/json',
             HTTP_AUTHORIZATION='Bearer test-token',
         )
@@ -1991,7 +2179,11 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.json()['attempt'], attempt)
         client.rpc.assert_called_once_with(
             'submit_lms_quiz_attempt',
-            {'p_quiz_id': quiz_id, 'p_answers': {question_id: 'A'}},
+            {
+                'p_quiz_id': quiz_id,
+                'p_answers': {question_id: 'A'},
+                'p_attempt_session_id': session_id,
+            },
         )
 
     @patch('lms_api.workflow_views._require_course_learner')
@@ -2005,7 +2197,12 @@ class LmsApiTests(TestCase):
         learner_or_staff,
         require_course_learner,
     ):
-        user_id, quiz_id, question_id = str(uuid4()), str(uuid4()), str(uuid4())
+        user_id, quiz_id, question_id, session_id = (
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+        )
         course_id = str(uuid4())
         attempt = {'id': str(uuid4()), 'score': 1, 'total_qns': 1, 'is_passed': True}
         client = MagicMock()
@@ -2016,7 +2213,10 @@ class LmsApiTests(TestCase):
 
         response = self.client.post(
             f'/api/quizzes/{quiz_id}/attempts/',
-            data={'answers': {question_id: 'A'}},
+            data={
+                'answers': {question_id: 'A'},
+                'attempt_session_id': session_id,
+            },
             content_type='application/json',
             HTTP_AUTHORIZATION='Bearer test-token',
         )
@@ -2029,8 +2229,78 @@ class LmsApiTests(TestCase):
         )
         client.rpc.assert_called_once_with(
             'submit_lms_quiz_attempt',
-            {'p_quiz_id': quiz_id, 'p_answers': {question_id: 'A'}},
+            {
+                'p_quiz_id': quiz_id,
+                'p_answers': {question_id: 'A'},
+                'p_attempt_session_id': session_id,
+            },
         )
+
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_quiz_attempt_start_uses_database_timer_session(self, authenticated_user):
+        quiz_id = str(uuid4())
+        attempt_session = {
+            'id': str(uuid4()),
+            'started_at': '2026-12-12T10:00:00+00:00',
+            'duration_minutes': 15,
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = attempt_session
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Student'})
+
+        response = self.client.post(
+            f'/api/quizzes/{quiz_id}/attempts/start/',
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), {'attempt_session': attempt_session})
+        client.rpc.assert_called_once_with(
+            'start_lms_quiz_attempt',
+            {'p_quiz_id': quiz_id},
+        )
+
+    @patch('lms_api.workflow_views._upload_to_storage')
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._require_course_learner_or_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_enrolled_student_can_upload_assignment_file(
+        self,
+        authenticated_user,
+        learner_or_staff,
+        get_one,
+        course_for_module,
+        insert,
+        upload_to_storage,
+    ):
+        user_id, assignment_id, module_id = str(uuid4()), str(uuid4()), str(uuid4())
+        submission = {
+            'id': str(uuid4()),
+            'user_id': user_id,
+            'module_id': module_id,
+            'assignment_id': assignment_id,
+            'upload_url': f'{user_id}/{assignment_id}/{"a" * 32}.pdf',
+        }
+        client = MagicMock()
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+        get_one.return_value = {'id': assignment_id, 'module_id': module_id}
+        course_for_module.return_value = str(uuid4())
+        learner_or_staff.return_value = True
+        insert.return_value = submission
+
+        response = self.client.post(
+            f'/api/assignments/{assignment_id}/submissions/',
+            {'file': SimpleUploadedFile('work.pdf', b'pdf-content', content_type='application/pdf')},
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['submission'], submission)
+        upload_to_storage.assert_called_once()
+        insert.assert_called_once()
 
     @patch('lms_api.workflow_views._require_course_learner')
     @patch('lms_api.workflow_views._course_for_lesson')

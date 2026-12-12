@@ -20,7 +20,7 @@ if not exist "%ENV_FILE%" (
 
 if not exist "%PYTHON%" (
     echo Missing .venv\Scripts\python.exe.
-    echo Create a Python 3.12+ virtual environment and install requirements.txt first.
+    echo Create a Python 3.12+ virtual environment and install requirements-dev.txt first.
     goto failed
 )
 
@@ -47,10 +47,10 @@ if /i "%SUPABASE_ANON_KEY%"=="your-supabase-anon-key" (
     goto failed
 )
 
-"%PYTHON%" -c "import django, supabase" >nul 2>&1
+"%PYTHON%" -c "import django, supabase, debug_toolbar" >nul 2>&1
 if errorlevel 1 (
-    echo Installing Python dependencies from requirements.txt...
-    "%PYTHON%" -m pip install -r requirements.txt
+    echo Installing Python development dependencies from requirements-dev.txt...
+    "%PYTHON%" -m pip install -r requirements-dev.txt
     if errorlevel 1 goto failed
 )
 
