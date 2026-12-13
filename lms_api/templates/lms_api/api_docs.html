@@ -105,7 +105,7 @@
               <tr><td><span class="role role-public">Anonymous</span></td><td>Health check, published courses and learning-content browsing.</td></tr>
               <tr><td><span class="role role-student">Student</span></td><td>Own profile, enrollments, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses.</td></tr>
               <tr><td><span class="role role-tutor">Tutor</span></td><td>Manage assigned course content, assessments, submissions, forums, certificates, and course analytics.</td></tr>
-              <tr><td><span class="role role-admin">Admin</span></td><td>Read bounded user profiles; manage all courses and categories, content, assessments, submissions, forums, certificates, platform statistics, and analytics.</td></tr>
+              <tr><td><span class="role role-admin">Admin</span></td><td>Manage user roles, courses and categories, content, assessments, submissions, forums, certificates, platform statistics, analytics, and audit history.</td></tr>
             </tbody>
           </table>
         </div>
@@ -187,7 +187,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
 
         <article class="endpoint endpoint-card">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/courses/</code><span class="auth-badge">Public</span></div>
-          <p>Lists at most 50 published courses, newest first. Draft and cancelled courses are excluded. Each course includes <code>avg_rating</code> (0 if unrated) and <code>total_reviews</code>.</p>
+          <p>Lists at most 50 courses, newest first. Supabase row-level security exposes published courses to everyone, a Tutor's own unpublished courses to that Tutor, and all courses to Admins. The optional <code>status</code> filter accepts valid course statuses separated by <code>|</code>; row-level security still controls visibility. Each course includes <code>avg_rating</code> (0 if unrated) and <code>total_reviews</code>.</p>
           <div class="code-block">
             <div class="code-title">200 · RESPONSE</div>
             <pre><code>{
@@ -390,16 +390,18 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/questions/{question_id}/options/</code></td><td>PUT</td><td>Staff set answer choices and the correct answer. The answer key is not directly selectable by client keys.</td></tr>
               <tr><td><code>/api/quizzes/{quiz_id}/attempts/</code></td><td>GET, POST</td><td>Students submit answers and view their own attempts; course staff can view course attempts. Passing is 50%; quiz XP is awarded once on first pass.</td></tr>
               <tr><td><code>/api/modules/{module_id}/assignments/</code><br><code>/api/assignments/{assignment_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course staff manage assignments; enrolled students can read them.</td></tr>
-              <tr><td><code>/api/assignments/{assignment_id}/submissions/</code><br><code>/api/assignment-submissions/{submission_id}/</code></td><td>GET, POST<br>PATCH</td><td>Students submit a previously uploaded Storage URL; staff review scores and XP transactionally.</td></tr>
+              <tr><td><code>/api/assignments/{assignment_id}/submissions/</code><br><code>/api/assignment-submissions/{submission_id}/</code></td><td>GET, POST<br>PATCH</td><td>Students submit a previously uploaded Storage URL; staff can update score and XP independently. Omitted values are retained, and XP is synchronized transactionally.</td></tr>
               <tr><td><code>/api/courses/{course_id}/forum/</code><br><code>/api/forums/{forum_id}/discussions/</code></td><td>GET, POST<br>GET, POST</td><td>Every course has an automatically created forum. Discussions start empty; course participants may create them and contribute.</td></tr>
               <tr><td><code>/api/discussions/{discussion_id}/posts/</code><br><code>/api/posts/{post_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Participants post and reply; authors or course staff can edit and delete.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/comments/</code><br><code>/api/comments/{comment_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Enrolled students comment on lessons; authors or course staff can moderate.</td></tr>
               <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Courses offering certificates automatically issue one after every lesson is complete; Tutors/Admins can also issue certificates for completed courses.</td></tr>
               <tr><td><code>/api/admin/certificates/</code></td><td>GET</td><td>Admin-only paginated certificate directory and UUID verification; revocation is not supported by the current schema.</td></tr>
-              <tr><td><code>/api/admin/users/</code></td><td>GET</td><td>Admin-only profile directory with role/search filters and bounded pagination.</td></tr>
-              <tr><td><code>/api/xp/</code></td><td>GET</td><td>Students see their own XP events and total points.</td></tr>
+              <tr><td><code>/api/admin/users/</code><br><code>/api/admin/users/{user_id}/role/</code></td><td>GET<br>PATCH</td><td>Admin-only profile directory; Admins can update another user's role. Self-demotion and demotion of the last Admin are blocked.</td></tr>
+              <tr><td><code>/api/admin/audit-logs/</code></td><td>GET</td><td>Admin-only paginated history of role, course, grading, certificate, and XP-policy changes.</td></tr>
+              <tr><td><code>/api/xp/</code></td><td>GET</td><td>Paginated personal XP history with the exact total and event count.</td></tr>
               <tr><td><code>/api/xp/settings/</code></td><td>GET, PUT</td><td>Admins manage XP awarded for lesson/course completion, forum posts, and lesson comments.</td></tr>
               <tr><td><code>/api/analytics/admin/</code></td><td>GET</td><td>Platform-wide aggregate totals and monthly activity.</td></tr>
+              <tr><td><code>/api/analytics/admin/tutors/</code><br><code>/api/analytics/admin/students/</code></td><td>GET<br>GET</td><td>Paginated tutor course/performance and student engagement/learning reports.</td></tr>
               <tr><td><code>/api/analytics/admin/at-risk-learners/</code></td><td>GET</td><td>Expired/expiring enrollments, learner inactivity, low progress, and learner/instructor follow-up details.</td></tr>
               <tr><td><code>/api/analytics/admin/courses/</code></td><td>GET</td><td>Course completion, learner progress, quiz performance, pending submissions, forum engagement, and ratings.</td></tr>
               <tr><td><code>/api/analytics/admin/pending-work/</code></td><td>GET</td><td>Oldest ungraded submissions with priority and identifiers for the existing grading action.</td></tr>
@@ -458,14 +460,14 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>POST /api/quizzes/{id}/attempts/</code> (Student)</td><td><code>answers</code> object mapping question UUIDs to selected answer strings</td><td><code>{"attempt": {id,user_id,score,is_passed,quiz_id,taken_at,total_qns,created_at,updated_at}}</code></td></tr>
               <tr><td><code>POST /api/modules/{id}/assignments/</code> (course staff)</td><td><code>questions</code>; optional non-negative <code>total_score</code> or null</td><td><code>{"assignment": {id,questions,module_id,total_score}}</code></td></tr>
               <tr><td><code>POST /api/assignments/{id}/submissions/</code> (Student)</td><td><code>upload_url</code> required, max 2048 characters</td><td><code>submission</code>: <code>id, upload_url, user_id, module_id, xp_value, score, created_at, updated_at, assignment_id</code></td></tr>
-              <tr><td><code>PATCH /api/assignment-submissions/{id}/</code> (course staff)</td><td>At least one of non-negative <code>score</code> or <code>xp_value</code></td><td><code>submission</code> with the fields above</td></tr>
+              <tr><td><code>PATCH /api/assignment-submissions/{id}/</code> (course staff)</td><td>At least one of non-negative <code>score</code> or <code>xp_value</code>; omitted values retain their saved values</td><td><code>submission</code> with the fields above</td></tr>
               <tr><td><code>GET /api/courses/{id}/forum/</code></td><td>None; enrolled Student or course staff</td><td><code>{"forum": {id,course_id,created_at,updated_at}}</code>; forums are automatically created for courses</td></tr>
               <tr><td><code>GET /api/tutor/students/</code> (Tutor or Admin)</td><td>None; bearer token required</td><td><code>results[]</code>: <code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code></td></tr>
               <tr><td><code>POST /api/forums/{id}/discussions/</code> (participant)</td><td><code>title</code></td><td><code>discussion</code>: <code>id, title, forum_id, profile_image, created_at, updated_at, created_by</code></td></tr>
               <tr><td><code>POST /api/discussions/{id}/posts/</code> (participant)</td><td><code>body</code>; optional <code>parent_id</code> in same discussion</td><td><code>post</code>: <code>id, discussion_id, user_id, body, parent_id, created_at</code></td></tr>
               <tr><td><code>POST /api/lessons/{id}/comments/</code> (enrolled Student)</td><td><code>description</code>; optional <code>upload_url</code></td><td><code>comment</code>: <code>id, description, user_id, lesson_id, upload_url, created_at, updated_at</code></td></tr>
               <tr><td><code>POST /api/certificates/</code> (course staff)</td><td><code>course_id</code>, <code>user_id</code></td><td><code>{"certificate": {id,course_id,user_id,issued_at}}</code></td></tr>
-              <tr><td><code>GET /api/xp/</code> (Student)</td><td>None</td><td><code>{"results": [...], "total_points": number}</code></td></tr>
+              <tr><td><code>GET /api/xp/</code> (Student, Tutor, or Admin)</td><td>Optional <code>limit=1..1000</code> and <code>offset=0..100000</code></td><td><code>results[], total_points, total_events, limit, offset</code>; totals cover the complete XP ledger.</td></tr>
             </tbody>
           </table>
         </div>
@@ -494,6 +496,8 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td>Student analytics</td><td><code>courses_enrolled, courses_completed, course_progress[], lessons_completed, quiz_attempts, quizzes_passed, quiz_accuracy_percent, xp_total, certificates[]</code></td></tr>
               <tr><td>Tutor analytics</td><td><code>courses_managed, students_enrolled, course_metrics[]</code>; each metric has course data, enrollment/completion counts, and <code>average_progress_percent</code>.</td></tr>
               <tr><td>Admin analytics</td><td><code>statistics</code> contains aggregate users, courses, enrollments, learning, community, and rating totals; <code>analytics.monthly_activity[]</code> contains the last 12 months of user, enrollment, quiz, and certificate counts.</td></tr>
+              <tr><td>Admin tutor / student reports</td><td>Tutors: course, enrollment, completion, progress, and pending grading metrics. Students: enrollments, lesson/quiz activity, certificates, XP, and latest activity.</td></tr>
+              <tr><td>Admin audit logs</td><td>Paginated actor, action, entity, safe before/after fields, and timestamp for audited Admin changes.</td></tr>
               <tr><td>Admin at-risk learners</td><td><code>total, limit, inactive_days</code>; <code>results[]</code> includes learner/course/enrollment IDs, risk reason, progress, last activity, expiry, and learner/instructor contact.</td></tr>
               <tr><td>Admin course health</td><td><code>total, limit</code>; <code>results[]</code> includes enrollment/completion, lesson progress, quiz, pending-submission, forum, rating, and instructor metrics.</td></tr>
               <tr><td>Admin pending work</td><td><code>total, limit</code>; <code>results[]</code> includes submission/learner/course/module IDs, waiting time, priority, and instructor contact.</td></tr>
@@ -536,6 +540,18 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/</code><span class="auth-badge auth-required">Admin</span></div>
           <p>Returns platform-wide aggregate statistics and monthly activity for the current and previous 11 months. Includes user roles, course statuses, enrollments, learning activity, quiz pass rate, XP, certificates, forum activity, and course ratings. The endpoint returns aggregates only, not profile records.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/tutors/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Paginated tutor report with managed/published courses, learners, completions, average lesson progress, and pending grading. Supports <code>limit=1..500</code> and <code>offset=0..100000</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/students/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Paginated student engagement report with active/completed enrollments, completed lessons, quiz attempts/passes, certificates, XP, and most recent learning or community activity. Supports <code>limit=1..500</code> and <code>offset=0..100000</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/admin/audit-logs/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Returns persisted Admin-attributed user, course/content, enrollment, grading, community, certificate, and XP-policy changes with safe before/after snapshots. Filter by exact <code>action</code> or <code>entity_type</code>; supports <code>limit=1..500</code> and <code>offset=0..100000</code>.</p>
         </article>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/analytics/admin/at-risk-learners/</code><span class="auth-badge auth-required">Admin</span></div>
@@ -613,7 +629,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/analytics/student/ -Headers $headers
           </div>
           <span class="section-number">10</span>
         </div>
-        <p>Course content, weekly plans, enrollment deadlines and retakes, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, bounded Admin user/certificate reads, and role-scoped analytics are implemented. The LMS API does not yet persist audit events or support certificate revocation. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
+        <p>Course content, weekly plans, enrollment deadlines and retakes, uploads, quizzes, submissions, discussions, lesson comments, progress, certificates, XP, Admin role management, audit history, and role-scoped analytics are implemented. Certificate revocation is not supported by the current schema. Apply all SQL migrations in filename order and verify behavior against a Supabase test project with separate Student, Tutor, and Admin accounts before production. Login is handled by Supabase Auth; this API has no login endpoint.</p>
       </section>
 
       <footer class="api-footer">

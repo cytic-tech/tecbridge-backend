@@ -9,7 +9,6 @@ from .performance import (
     ApiPerformanceMiddleware,
     _MonitoredSupabaseClient,
     _request_queries,
-    record_supabase_auth_time,
 )
 
 
@@ -60,7 +59,6 @@ class PostgrestMonitoringTests(TestCase):
         request.resolver_match = SimpleNamespace(route='analytics/student/')
 
         def get_response(_request):
-            record_supabase_auth_time(12.5)
             _MonitoredSupabaseClient(FakeSupabaseClient()).table(
                 'enrollment'
             ).select('id').execute()
@@ -71,9 +69,8 @@ class PostgrestMonitoringTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['X-Debug-Django-SQL-Count'], '0')
-        self.assertEqual(response['X-Debug-Supabase-Auth-Ms'], '12.5')
         self.assertEqual(response['X-Debug-PostgREST-Count'], '1')
         self.assertIn('X-Debug-Request-Ms', response)
         log_info.assert_called_once()
-        self.assertEqual(log_info.call_args.args[8], 1)
-        self.assertTrue(log_info.call_args.args[11].startswith('enrollment.select:'))
+        self.assertEqual(log_info.call_args.args[7], 1)
+        self.assertTrue(log_info.call_args.args[10].startswith('enrollment.select:'))

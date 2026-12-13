@@ -4,7 +4,6 @@ import re
 from datetime import datetime, timedelta
 from functools import wraps
 from json import JSONDecodeError
-from time import perf_counter
 from uuid import UUID, uuid4
 
 from django.http import HttpRequest, JsonResponse
@@ -15,7 +14,6 @@ from postgrest.exceptions import APIError
 from storage3.exceptions import StorageApiError
 from supabase_auth.errors import AuthApiError
 
-from .performance import record_supabase_auth_time
 from .supabase_client import SupabaseConfigurationError, get_supabase_client
 
 logger = logging.getLogger(__name__)
@@ -25,9 +23,6 @@ COURSE_FIELDS = (
     'category_id,price,currency,outcomes,requirements,thumbnail_url,certificate,'
     'certificate_template,'
     'timeframe_days,weekly_plan,created_at,updated_at'
-)
-PROFILE_FIELDS = (
-    'id,first_name,second_name,email,phone,country,socials,role,avatar,bio'
 )
 ADMIN_DIRECTORY_FIELDS = 'id,first_name,second_name,email,role,avatar,bio,created_at'
 COURSE_STATUSES = {'Draft', 'Published', 'Cancelled'}
@@ -64,6 +59,8 @@ def api_errors(view):
             return JsonResponse({'error': 'Invalid or expired access token.'}, status=401)
         except APIError as error:
             logger.exception('Supabase request failed.')
+            if error.code in {'401', 'PGRST301'}:
+                return JsonResponse({'error': 'Invalid or expired access token.'}, status=401)
             if error.code == '23505':
                 return JsonResponse({'error': 'A record with the same unique value already exists.'}, status=409)
             if error.code == '42501':
@@ -126,6 +123,8 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/docs/'},
             {'method': 'GET', 'path': '/api/health/'},
             {'method': 'GET', 'path': '/api/admin/users/'},
+            {'method': 'PATCH', 'path': '/api/admin/users/{user_id}/role/'},
+            {'method': 'GET', 'path': '/api/admin/audit-logs/'},
             {'method': 'GET, POST', 'path': '/api/categories/'},
             {'method': 'PATCH, DELETE', 'path': '/api/categories/{category_id}/'},
             {'method': 'POST', 'path': '/api/uploads/profile-image/'},
@@ -168,6 +167,8 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/analytics/student/classmates/'},
             {'method': 'GET', 'path': '/api/analytics/tutor/'},
             {'method': 'GET', 'path': '/api/analytics/admin/'},
+            {'method': 'GET', 'path': '/api/analytics/admin/tutors/'},
+            {'method': 'GET', 'path': '/api/analytics/admin/students/'},
             {'method': 'GET', 'path': '/api/analytics/admin/at-risk-learners/'},
             {'method': 'GET', 'path': '/api/analytics/admin/courses/'},
             {'method': 'GET', 'path': '/api/analytics/admin/pending-work/'},
@@ -245,6 +246,39 @@ def admin_users(request: HttpRequest):
     })
 
 
+@api_errors
+@api_methods('PATCH')
+def admin_user_role(request: HttpRequest, user_id: str):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    payload = _json_body(request)
+    if set(payload) != {'role'}:
+        raise ApiProblem(400, 'Request body must contain only role.')
+    if not isinstance(payload['role'], str):
+        raise ApiProblem(400, 'role must be admin, tutor, or student.')
+
+    roles = {
+        'admin': 'Admin',
+        'tutor': 'Tutor',
+        'student': 'Student',
+    }
+    role = roles.get(payload['role'].strip().lower())
+    if role is None:
+        raise ApiProblem(400, 'role must be admin, tutor, or student.')
+
+    response = client.rpc(
+        'update_admin_user_role',
+        {'p_user_id': _uuid(user_id, 'user_id'), 'p_role': role},
+    ).execute()
+    if (
+        response is None
+        or not isinstance(response.data, dict)
+        or not isinstance(response.data.get('user'), dict)
+    ):
+        raise ApiProblem(502, 'The user role could not be updated.')
+    return JsonResponse(response.data)
+
+
 def _json_body(request: HttpRequest) -> dict:
     try:
         body = json.loads(request.body)
@@ -271,23 +305,8 @@ def _token(request: HttpRequest) -> str:
 
 
 def _authenticated_user(request: HttpRequest):
-    token = _token(request)
-    client = get_supabase_client(token)
-    auth_started = perf_counter()
-    try:
-        auth_user = client.auth.get_user(token).user
-    finally:
-        record_supabase_auth_time((perf_counter() - auth_started) * 1000)
-    if auth_user is None:
-        raise ApiProblem(401, 'Invalid or expired access token.')
-
-    response = (
-        client.table('users')
-        .select(PROFILE_FIELDS)
-        .eq('id', str(auth_user.id))
-        .maybe_single()
-        .execute()
-    )
+    client = get_supabase_client(_token(request))
+    response = client.rpc('get_current_lms_profile').execute()
     profile = response.data if response is not None else None
     if not profile:
         raise ApiProblem(403, 'A Techbridge profile is required for this account.')
@@ -485,23 +504,15 @@ def health(request):
 @api_methods('GET', 'POST')
 def courses(request):
     if request.method == 'GET':
-        if request.headers.get('Authorization'):
-            client, profile = _authenticated_user(request)
-        else:
-            client = get_supabase_client()
-            profile = None
+        authorization = request.headers.get('Authorization')
+        client = get_supabase_client(_token(request) if authorization else None)
         query = client.table('course').select(COURSE_FIELDS)
-        role = str((profile or {}).get('role', '')).strip().lower()
-        if role == 'tutor':
-            query = query.eq('instructor_id', profile['id'])
-            requested_statuses = request.GET.get('status')
-            if requested_statuses is not None:
-                statuses = requested_statuses.split('|')
-                if not statuses or any(status not in COURSE_STATUSES for status in statuses):
-                    raise ApiProblem(400, 'status must contain valid course statuses.')
-                query = query.in_('status', list(dict.fromkeys(statuses)))
-        elif role != 'admin':
-            query = query.eq('status', 'Published')
+        requested_statuses = request.GET.get('status')
+        if requested_statuses is not None:
+            statuses = requested_statuses.split('|')
+            if not statuses or any(status not in COURSE_STATUSES for status in statuses):
+                raise ApiProblem(400, 'status must contain valid course statuses.')
+            query = query.in_('status', list(dict.fromkeys(statuses)))
         response = query.order('created_at', desc=True).limit(50).execute()
         results = _attach_course_rating_summaries(client, response.data)
         return JsonResponse({'results': results}, status=200)

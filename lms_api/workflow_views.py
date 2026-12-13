@@ -86,6 +86,10 @@ def _client(request: HttpRequest):
     return get_supabase_client(_token(request) if authorization else None)
 
 
+def _authenticated_client(request: HttpRequest):
+    return get_supabase_client(_token(request))
+
+
 def _all_rows(query, page_size: int = 1000) -> list[dict]:
     records = []
     start = 0
@@ -684,9 +688,7 @@ def lesson_detail(request: HttpRequest, lesson_id: str):
 @api_methods('POST')
 def complete_lesson(request: HttpRequest, lesson_id: str):
     lesson_id = _uuid(lesson_id, 'lesson_id')
-    client, profile = _authenticated_user(request)
-    course_id, _ = _course_for_lesson(client, lesson_id)
-    _require_course_learner(client, profile, course_id)
+    client = _authenticated_client(request)
     payload = _json_body(request) if request.body else {}
     if payload:
         raise ApiProblem(400, 'No request fields are accepted for lesson completion.')
@@ -1224,24 +1226,7 @@ def assignment_submission_download(request: HttpRequest, submission_id: str):
 def assignment_submission_detail(request: HttpRequest, submission_id: str):
     submission_id = _uuid(submission_id, 'submission_id')
     client, profile = _authenticated_user(request)
-    upload = _get_one(client, 'assignment_upload', UPLOAD_FIELDS, id=submission_id)
-    if not upload:
-        raise ApiProblem(404, 'Submission not found.')
-    _require_course_staff(
-        client,
-        profile,
-        _course_for_module(client, upload['module_id']),
-    )
-    if upload.get('assignment_id'):
-        assignment = _get_one(
-            client,
-            'assignment',
-            ASSIGNMENT_FIELDS,
-            id=upload['assignment_id'],
-        )
-        total_score = assignment.get('total_score') if assignment else None
-    else:
-        total_score = None
+    _require_role(profile, 'tutor', 'admin')
     payload = _allowed(_json_body(request), {'score', 'xp_value'}, 'submission review')
     if not payload:
         raise ApiProblem(400, 'Provide score or xp_value to review the submission.')
@@ -1249,14 +1234,10 @@ def assignment_submission_detail(request: HttpRequest, submission_id: str):
         _integer(payload, 'score')
     if 'xp_value' in payload:
         _integer(payload, 'xp_value')
-    score = payload.get('score', upload.get('score'))
-    xp_value = payload.get('xp_value', upload.get('xp_value', 0))
-    if score is not None and total_score is not None and score > total_score:
-        raise ApiProblem(400, 'score cannot exceed the assignment total_score.')
     submission = client.rpc('grade_lms_assignment_submission', {
         'p_submission_id': submission_id,
-        'p_score': score,
-        'p_xp_value': xp_value,
+        'p_score': payload.get('score'),
+        'p_xp_value': payload.get('xp_value'),
     }).execute().data
     return JsonResponse({'submission': submission})
 
@@ -1655,15 +1636,25 @@ def admin_certificates(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def xp_events(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'student', 'tutor', 'admin')
-    rows = _all_rows(
-        client.table('xp_events')
-        .select('id,user_id,source_type,source_id,points')
-        .eq('user_id', profile['id'])
-        .limit(1000)
-    )
-    return JsonResponse({'results': rows, 'total_points': sum(row['points'] for row in rows)})
+    client = _authenticated_client(request)
+    raw_limit = request.GET.get('limit', '1000')
+    if (
+        not raw_limit.isascii()
+        or not raw_limit.isdigit()
+        or len(raw_limit) > 4
+        or not 1 <= int(raw_limit) <= 1000
+    ):
+        raise ApiProblem(400, 'limit must be an integer between 1 and 1000.')
+    response = client.rpc(
+        'get_lms_xp_summary',
+        {
+            'p_limit': int(raw_limit),
+            'p_offset': _admin_analytics_offset(request),
+        },
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'XP history could not be loaded.')
+    return JsonResponse(response.data)
 
 
 @api_errors
@@ -1707,8 +1698,7 @@ def xp_settings(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def student_analytics(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'student', 'tutor', 'admin')
+    client = _authenticated_client(request)
     response = client.rpc('get_student_lms_analytics').execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Student analytics could not be loaded.')
@@ -1720,8 +1710,7 @@ def student_analytics(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def student_classmates(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'student')
+    client = _authenticated_client(request)
     response = client.rpc('get_student_classmates').execute()
     result = response.data
     if not isinstance(result, dict) or not isinstance(result.get('courses'), list):
@@ -1732,8 +1721,7 @@ def student_classmates(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def tutor_analytics(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'tutor', 'admin')
+    client = _authenticated_client(request)
     response = client.rpc('get_tutor_lms_analytics').execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Tutor analytics could not be loaded.')
@@ -1743,8 +1731,7 @@ def tutor_analytics(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def admin_analytics(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'admin')
+    client = _authenticated_client(request)
     response = client.rpc('get_admin_lms_analytics').execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Admin analytics could not be loaded.')
@@ -1755,7 +1742,7 @@ def _admin_analytics_limit(request: HttpRequest, default: int = 100) -> int:
     raw_value = request.GET.get('limit')
     if raw_value is None:
         return default
-    if not raw_value.isascii() or not raw_value.isdigit():
+    if not raw_value.isascii() or not raw_value.isdigit() or len(raw_value) > 3:
         raise ApiProblem(400, 'limit must be an integer between 1 and 500.')
     value = int(raw_value)
     if not 1 <= value <= 500:
@@ -1765,7 +1752,7 @@ def _admin_analytics_limit(request: HttpRequest, default: int = 100) -> int:
 
 def _admin_analytics_offset(request: HttpRequest) -> int:
     raw_value = request.GET.get('offset', '0')
-    if not raw_value.isascii() or not raw_value.isdigit():
+    if not raw_value.isascii() or not raw_value.isdigit() or len(raw_value) > 6:
         raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
     value = int(raw_value)
     if value > 100000:
@@ -1776,8 +1763,7 @@ def _admin_analytics_offset(request: HttpRequest) -> int:
 @api_errors
 @api_methods('GET')
 def admin_at_risk_learners(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'admin')
+    client = _authenticated_client(request)
     limit = _admin_analytics_limit(request)
     inactive_days_value = request.GET.get('inactive_days', '14')
     if not inactive_days_value.isascii() or not inactive_days_value.isdigit():
@@ -1801,8 +1787,7 @@ def admin_at_risk_learners(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def admin_course_health(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'admin')
+    client = _authenticated_client(request)
     response = client.rpc(
         'get_admin_lms_course_health',
         {
@@ -1818,8 +1803,7 @@ def admin_course_health(request: HttpRequest):
 @api_errors
 @api_methods('GET')
 def admin_pending_work(request: HttpRequest):
-    client, profile = _authenticated_user(request)
-    _require_role(profile, 'admin')
+    client = _authenticated_client(request)
     response = client.rpc(
         'get_admin_lms_pending_work',
         {
@@ -1839,3 +1823,85 @@ def tutor_students(request: HttpRequest):
     _require_role(profile, 'tutor', 'admin')
     rows = _all_rows(client.rpc('get_tutor_student_enrollments'))
     return JsonResponse({'results': rows})
+
+
+@api_errors
+@api_methods('GET')
+def admin_audit_logs(request: HttpRequest):
+    client = _authenticated_client(request)
+
+    action = request.GET.get('action')
+    if action is not None and (
+        len(action) > 100 or not re.fullmatch(r'[a-z_.]+', action)
+    ):
+        raise ApiProblem(400, 'action may contain lowercase letters, underscores, and periods only.')
+
+    entity_type = request.GET.get('entity_type')
+    allowed_entity_types = {
+        'users',
+        'course',
+        'categories',
+        'module',
+        'lesson',
+        'quizzes',
+        'question',
+        'answer_options',
+        'assignment',
+        'assignment_upload',
+        'enrollment',
+        'forums',
+        'discussions',
+        'posts',
+        'comments',
+        'certificate',
+        'lms_xp_settings',
+    }
+    if entity_type is not None and entity_type not in allowed_entity_types:
+        raise ApiProblem(400, 'entity_type is not supported.')
+
+    response = client.rpc(
+        'get_admin_audit_logs',
+        {
+            'p_limit': _admin_analytics_limit(request, default=50),
+            'p_offset': _admin_analytics_offset(request),
+            'p_action': action or None,
+            'p_entity_type': entity_type or None,
+        },
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'Audit logs could not be loaded.')
+    return JsonResponse(response.data)
+
+
+def _admin_user_report(request: HttpRequest, procedure: str, error_message: str):
+    client = _authenticated_client(request)
+    response = client.rpc(
+        procedure,
+        {
+            'p_limit': _admin_analytics_limit(request),
+            'p_offset': _admin_analytics_offset(request),
+        },
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, error_message)
+    return JsonResponse(response.data)
+
+
+@api_errors
+@api_methods('GET')
+def admin_tutor_report(request: HttpRequest):
+    return _admin_user_report(
+        request,
+        'get_admin_lms_tutor_report',
+        'Tutor report could not be loaded.',
+    )
+
+
+@api_errors
+@api_methods('GET')
+def admin_student_report(request: HttpRequest):
+    return _admin_user_report(
+        request,
+        'get_admin_lms_student_report',
+        'Student report could not be loaded.',
+    )

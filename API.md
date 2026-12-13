@@ -3,7 +3,7 @@ Detailed reference for the Django API backed by Supabase. The visually styled ve
 
 ## 1. Start locally
 
-1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, `20261127072000_course_instructor_bio.sql` adds the public instructor bio field, `20261130001500_course_timetable_attempts.sql` adds course plans, enrollment attempts, deadlines, and task checklists, `20261130002000_course_ratings_and_general_level.sql` adds the General course level and enrolled-student star ratings, `20261130002500_course_rating_notes.sql` enables optional public notes on ratings, `20261203190000_tutor_course_learning_access.sql` permits Tutors to read private learning resources in published courses, `20261203191000_tutor_course_learner_enrollments.sql` permits Tutors to enroll and complete learner activities only in another Tutor's published course, `20261206142600_admin_course_learning.sql` permits Admins to enroll and complete learner activities in any published course, `20261206150000_admin_lms_analytics.sql` adds the privacy-preserving Admin statistics and activity analytics function, `20261209000000_admin_xp_rewards.sql` adds Admin-managed XP reward values and awards for lesson/course completion, forum posts, and lesson comments, `20261209010000_admin_analytics_followup.sql` adds Admin-only at-risk learner, course health, and pending submission analytics, `20261210000000_admin_user_directory.sql` permits Admins to read bounded user profiles, `20261212000000_student_classmates.sql` adds student-only classmate/leaderboard data, `20261213000000_analytics_aggregation.sql` adds scoped student/tutor analytics aggregations used to reduce API round trips, and `20261214000000_tutor_assessments.sql` adds titled tutor-created assessments, database-enforced timed quiz sessions, and private assignment submission storage. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
+1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables. Apply storage migrations to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. The storage migration requires `Profile_Images` and `Resources`; `20261127053500_course_thumbnails.sql` adds the public `Course_Thumbnails` bucket, `20261127061000_public_course_instructor.sql` enables the public instructor endpoint, `20261127065000_course_thumbnail_staging_uploads.sql` permits authenticated Tutors and Admins to upload via the tutor app's `courses/thumbnails/*` path, `20261127070000_any_authenticated_user_avatar_uploads.sql` permits every authenticated user to upload their own avatar, `20261127072000_course_instructor_bio.sql` adds the public instructor bio field, `20261130001500_course_timetable_attempts.sql` adds course plans, enrollment attempts, deadlines, and task checklists, `20261130002000_course_ratings_and_general_level.sql` adds the General course level and enrolled-student star ratings, `20261130002500_course_rating_notes.sql` enables optional public notes on ratings, `20261203190000_tutor_course_learning_access.sql` permits Tutors to read private learning resources in published courses, `20261203191000_tutor_course_learner_enrollments.sql` permits Tutors to enroll and complete learner activities only in another Tutor's published course, `20261206142600_admin_course_learning.sql` permits Admins to enroll and complete learner activities in any published course, `20261206150000_admin_lms_analytics.sql` adds the privacy-preserving Admin statistics and activity analytics function, `20261209000000_admin_xp_rewards.sql` adds Admin-managed XP reward values and awards for lesson/course completion, forum posts, and lesson comments, `20261209010000_admin_analytics_followup.sql` adds Admin-only at-risk learner, course health, and pending submission analytics, `20261210000000_admin_user_directory.sql` permits Admins to read bounded user profiles, `20261212000000_student_classmates.sql` adds student-only classmate/leaderboard data, `20261213000000_analytics_aggregation.sql` adds scoped student/tutor analytics aggregations used to reduce API round trips, `20261214000000_tutor_assessments.sql` adds titled tutor-created assessments, database-enforced timed quiz sessions, and private assignment submission storage, `20261216000000_admin_roles_reports_audit.sql` adds Admin role changes, reports, and audit history, and `20261217000000_xp_idempotency_api_speed.sql` deduplicates XP awards, enforces one reward per source, backfills course-completion XP, adds report indexes, and replaces redundant per-request Auth checks with a PostgREST identity RPC. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
 2. Install local development dependencies with `.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`. Double-click `run_api.bat`, or run it from Command Prompt. On first run it creates `.env` from `.env.example`. Check that `.env` has the correct `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
 3. The batch file checks the Django setup and starts the server at `http://127.0.0.1:8002` by default. Change `LMS_API_PORT` in `.env` if that port is in use. It sets `DJANGO_DEBUG=true` for local development and creates a temporary Django secret if the example placeholder is unchanged.
 4. Open another terminal or an API client to send requests. Press Ctrl+C in the server window to stop it.
@@ -17,7 +17,7 @@ py -3 -m venv .venv
 
 Use Python 3.12 or newer. `.env` is ignored by Git; do not commit it. The API only needs Supabase's anon/publishable key, never the service-role key.
 
-With `DJANGO_DEBUG=true`, the Django Debug Toolbar is enabled for local HTML responses. Its SQL panel shows Django's SQLite activity, not Supabase queries. API requests also log `API PERF` summaries and return debug-only timing headers with Django SQL query count/time, total request time, Supabase Auth validation time, PostgREST call count/time, remaining request time outside those calls, and slowest operation. Never enable debug mode in deployment.
+With `DJANGO_DEBUG=true`, the Django Debug Toolbar is enabled for local HTML responses. Its SQL panel shows Django's SQLite activity, not Supabase queries. API requests also log `API PERF` summaries and return debug-only timing headers with Django SQL query count/time, total request time, PostgREST call count/time, remaining request time outside those calls, and slowest operation. Never enable debug mode in deployment.
 
 ## 2. Base URL and formats
 
@@ -35,7 +35,7 @@ With `DJANGO_DEBUG=true`, the Django Debug Toolbar is enabled for local HTML res
 
 ## 3. Authentication and roles
 
-The client signs in or signs up with Supabase Auth and sends its access token to this API. This API validates the token with Supabase Auth and sends the same caller token to PostgREST, so database Row Level Security remains active.
+The client signs in or signs up with Supabase Auth and sends its access token to this API. PostgREST validates the signed access token and database functions/RLS enforce identity and roles. The API avoids a separate Supabase Auth user lookup on every request.
 
 The Auth trigger migration creates a `public.users` profile after Supabase Auth creates an account. New profiles receive the `Student` role by default. If signup user metadata sets `role` to `Tutor` (case-insensitive), the profile receives the `Tutor` role; the Tutor app sends this metadata. Other role values, including `Admin`, default to `Student`. The trigger only runs for new Auth users, so applying it does not change existing profiles. It also reads optional `first_name` and `second_name` from user metadata. Profiles do not contain a password hash; Supabase Auth owns passwords.
 
@@ -125,7 +125,7 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 
 #### API scope and browser integration limits
 
-- `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is a read-only, Admin-only directory with role filtering, bounded search, and pagination; it cannot create, update, delete, or change roles. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`. Admin role assignment remains a trusted-admin operation.
+- `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is an Admin-only directory with role filtering, bounded search, and pagination. Admins can change another user's role with `PATCH /admin/users/{user_id}/role/`; database checks prevent self-demotion and demotion of the last Admin. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`.
 - There is no Django signup, login, logout, confirmation, or password-reset endpoint. Use Supabase Auth directly.
 - `POST /uploads/profile-image/` stores the caller's image in `Profile_Images` and updates their own avatar. Course staff upload lesson/note files to `Resources`; private resource URLs are issued to enrolled students, course staff, and Tutors learning from published courses.
 - Browser requests from other origins are restricted to `CORS_ALLOWED_ORIGINS`, a comma-separated list of exact frontend origins including the scheme and no trailing slash. Configure the deployed Student, Tutor, and Admin origins in the hosting environment. Django Admin cookie requests may also require `CSRF_TRUSTED_ORIGINS`. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
@@ -137,7 +137,7 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 | Tutor | Browse published courses and participate in their forums; enroll as a learner and track progress/quiz attempts only in another Tutor's published course; manage their own course content, assessments, submissions, forums, and certificates; view analytics for their courses |
 | Admin | Read the bounded user directory; create and manage courses; enroll as a learner in any published course and track learner progress; manage course content, assessments, submissions, forums, and certificates; view platform statistics and analytics |
 
-Users can self-register for the Tutor role by submitting `role: "Tutor"` in Supabase Auth signup metadata; the Tutor app does this by default. User metadata cannot grant Admin access. Admin role assignment remains a trusted administrative process, and there is no API endpoint for changing an existing role. All workflow requests use the caller's access token, and Supabase RLS remains active. Quiz answer keys are never selectable by client roles; quiz grading and completion XP run through restricted database functions.
+Users can self-register for the Tutor role by submitting `role: "Tutor"` in Supabase Auth signup metadata; the Tutor app does this by default. User metadata cannot grant Admin access. Only an authenticated Admin can change an existing user's role, and role changes are recorded in the Admin audit log. All workflow requests use the caller's access token, and Supabase RLS remains active. Quiz answer keys are never selectable by client roles; quiz grading and completion XP run through restricted database functions.
 
 ## 4. Endpoints
 
@@ -171,9 +171,9 @@ Returns process health. This endpoint does not test the Supabase connection.
 
 ### `GET /courses/`
 
-Lists up to 50 published courses, newest first. Draft and cancelled courses are not included for anonymous users, Students, and Tutors. Authenticated Admins see all statuses so they can review courses they create. Each course includes `avg_rating` (0 when unrated) and `total_reviews`.
+Lists up to 50 courses, newest first. Row-level security exposes published courses to everyone, a Tutor's own unpublished courses to that Tutor, and all courses to Admins. Each course includes `avg_rating` (0 when unrated) and `total_reviews`. The optional `status` filter accepts one or more valid course statuses separated by `|`; row-level security still controls which matching rows the caller can see.
 
-**Authentication:** optional; Admin authentication is required to include Draft and Cancelled courses.
+**Authentication:** optional. Authenticated requests use the caller's Supabase token, and course visibility is enforced by Supabase row-level security.
 
 **Success `200`:**
 
@@ -547,7 +547,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/assignments/{assignment_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
 | `/assignments/{assignment_id}/submissions/` | GET, POST | Enrolled learners upload/view their own files; staff view all submissions. |
 | `/assignment-submissions/{submission_id}/download/` | GET | Submission owner or course staff receive a short-lived signed file URL. |
-| `/assignment-submissions/{submission_id}/` | PATCH | Course staff set score and XP; scores cannot exceed `total_score`. |
+| `/assignment-submissions/{submission_id}/` | PATCH | Course staff update score and/or XP; omitted values are retained, scores cannot exceed `total_score`, and XP updates with the grade transactionally. |
 | `/courses/{course_id}/forum/` | GET, POST | Participants read; course staff create the course forum. |
 | `/forums/{forum_id}/discussions/` | GET, POST | Enrolled students, course staff, and Tutors learning from published courses participate. |
 | `/discussions/{discussion_id}/` | GET, PATCH, DELETE | Discussion author or course staff can edit/delete. |
@@ -556,16 +556,20 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/lessons/{lesson_id}/comments/` | GET, POST | Course participants read; enrolled learners comment. |
 | `/comments/{comment_id}/` | PATCH, DELETE | Comment author or course staff can edit/delete. |
 | `/certificates/` | GET, POST | Students list their own; staff list and manually issue certificates. |
-| `/xp/` | GET | Student, Tutor, or Admin's own XP events and total points. |
+| `/xp/` | GET | Student, Tutor, or Admin's own paginated XP events and exact all-time total. |
 | `/xp/settings/` | GET, PUT | Admin reads and updates XP rewards for lesson completion, course completion, forum posts, and lesson comments. |
 | `/analytics/student/classmates/` | GET | Student sees class members and a course leaderboard for courses they share. |
 | `/analytics/admin/` | GET | Admin-only platform totals and 12-month user, enrollment, quiz, and certificate activity. |
+| `/analytics/admin/tutors/` | GET | Admin-only paginated tutor course, learner, completion, progress, and pending-grading report. |
+| `/analytics/admin/students/` | GET | Admin-only paginated student enrollment, learning, quiz, certificate, XP, and latest activity report. |
 | `/analytics/admin/at-risk-learners/` | GET | Admin-only current enrollment risks, inactivity, progress, expiry, learner and instructor contact data. |
 | `/analytics/admin/courses/` | GET | Admin-only course health, learner progress, quiz outcomes, pending submissions, forum activity, and ratings. |
 | `/analytics/admin/pending-work/` | GET | Admin-only ungraded assignment submissions with wait time, priority, learner, course, and instructor IDs. |
+| `/admin/audit-logs/` | GET | Admin-only paginated audit history for role, course, grading, certificate, and XP-policy changes. |
+| `/admin/users/{user_id}/role/` | PATCH | Admin-only role change for another user; self-demotion and removal of the last Admin are blocked. |
 | `/uploads/profile-image/` | POST | Authenticated users upload their own public profile image. |
 
-Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts `score` and optional `xp_value`; XP changes are recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
+Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts `score` and/or `xp_value`; a field omitted from a partial update is retained, and XP ledger changes are recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
 
 Store the resource upload response's `path` in a lesson's `content_url` or notes JSON. Do not persist the temporary `signed_url`; request a fresh URL from `/modules/{module_id}/resources/signed-url/` when the file is displayed.
 
@@ -608,8 +612,10 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `POST /lessons/{id}/comments/` (enrolled learner) | `description` required; optional `upload_url` non-empty string/null (max 2048 chars) | `comment`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
 | `POST /certificates/` (course staff) | `course_id`, `user_id` UUIDs required | `certificate`: `id`, `course_id`, `user_id`, `issued_at` |
 | `GET /admin/users/` (Admin) | Optional `role` (`admin`, `tutor`/`instructor`, `student`), `search` (up to 100 safe characters), `limit` (1–100, default 50), and `offset` (0–100,000, default 0) | `total`, `limit`, `offset`, `results[]`: profile fields and `created_at` |
+| `PATCH /admin/users/{user_id}/role/` (Admin) | JSON `{"role":"Student"}`, `{"role":"Tutor"}`, or `{"role":"Admin"}` | `user`: `id`, names, email, and updated role |
+| `GET /admin/audit-logs/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), exact `action`, and `entity_type` (`users`, `course`, `categories`, `module`, `lesson`, `quizzes`, `question`, `answer_options`, `assignment`, `assignment_upload`, `enrollment`, `forums`, `discussions`, `posts`, `comments`, `certificate`, `lms_xp_settings`) | `total`, `limit`, `offset`, `results[]`: actor, action, entity, safe before/after fields, timestamp |
 | `GET /admin/certificates/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), or `certificate_id` UUID for verification | `total`, `limit`, `offset`, `results[]`: certificate ID, learner name/email, course title, issue time |
-| `GET /xp/` (Student, Tutor, or Admin) | None | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; `total_points` |
+| `GET /xp/` (Student, Tutor, or Admin) | Optional `limit` (1–1,000, default 1,000) and `offset` (0–100,000, default 0) | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; exact `total_points`, `total_events`, `limit`, `offset` |
 | `GET /xp/settings/` (Admin) | None | `results[]`: `action`, `points` |
 | `PUT /xp/settings/` (Admin) | `settings` object with exactly `lesson_completion`, `course_completion`, `discussion_post`, and `lesson_comment` (integer points, 0–10,000) | Updated `results[]`: `action`, `points` |
 
@@ -623,7 +629,7 @@ For `PATCH`/`DELETE` resource routes, the detail route table above lists the sup
 
 `PATCH /discussions/{id}/` accepts `title`; `PATCH /posts/{id}/` accepts `body`; `PATCH /comments/{id}/` accepts `description` and/or `upload_url`. Authors may edit/delete their own discussion, post, or comment; course staff may also edit/delete items for their course. Students can create discussions and replies only in courses where they are enrolled. Tutors can read published courses and participate in their forums, but can manage course content and forum setup only for courses assigned to them. Lesson comments require a learner enrollment.
 
-The endpoint limits are intentional: categories 100; course list 50; modules 100; lessons 200; quizzes 100; quiz attempts 200; assignments 100; submissions 200; discussions 200; posts 500; comments 500; certificates 200 for students/500 for course staff; Admin user directory 100 per page; Admin certificate list 500 per page; XP events 1,000. Analytics use bounded internal data reads.
+The endpoint limits are intentional: categories 100; course list 50; modules 100; lessons 200; quizzes 100; quiz attempts 200; assignments 100; submissions 200; discussions 200; posts 500; comments 500; certificates 200 for students/500 for course staff; Admin user directory 100 per page; Admin certificate list 500 per page; XP history 1,000 per page. XP totals aggregate the complete ledger independently of the page size. Analytics use bounded internal data reads.
 
 #### Read models and analytics response fields
 
@@ -651,7 +657,11 @@ The endpoint limits are intentional: categories 100; course list 50; modules 100
 
 `GET /analytics/admin/` returns `statistics` with aggregate user-role counts, course-status counts, active/completed enrollment counts, completed lessons, quiz attempts/pass rate, awarded XP, issued certificates, forum discussions/posts, and course rating totals/average. Its `analytics.monthly_activity[]` contains the last 12 months (including the current month), with `month`, `new_users`, `new_enrollments`, `quiz_attempts`, and `certificates_issued`. It is Admin-only and returns aggregate counts rather than user records. Admins can use `/analytics/tutor/` for the existing per-course completion metrics.
 
-The Admin certificate endpoint lists and verifies persisted certificate IDs and supports course-completion-checked issuance through `POST /certificates/`. The current certificate schema has no revoked state, so revoke/restore/delete and revocation statistics are not exposed. The LMS API does not yet persist audit events; the Admin Audit Logs screen must not represent sample data as real activity.
+`GET /analytics/admin/tutors/` and `/analytics/admin/students/` provide paginated, per-user reports. Tutor rows include managed and published courses, enrollment and completion totals, average lesson progress, and pending submissions. Student rows include active/completed enrollments, lesson and quiz activity, certificates, XP, and most recent learning/community activity. Both reports accept `limit` (1–500, default 100) and `offset` (0–100,000, default 0).
+
+`GET /admin/audit-logs/` returns persisted Admin-attributed changes to user roles, courses, assignment grading, certificates, and XP settings. Audit snapshots intentionally omit private submission URLs and course/content bodies. Role changes are performed with `PATCH /admin/users/{user_id}/role/`; only `Student`, `Tutor`, and `Admin` are accepted. The database prevents Admins changing their own role or demoting the last Admin. Audit records are append-only for API callers and visible only through the Admin-only report.
+
+The Admin certificate endpoint lists and verifies persisted certificate IDs and supports course-completion-checked issuance through `POST /certificates/`. The current certificate schema has no revoked state, so revoke/restore/delete and revocation statistics are not exposed.
 
 `GET /analytics/admin/at-risk-learners/` returns current latest-attempt enrollments that are expired, expire within 7 days, have no activity within `inactive_days` (default 14), or have less than 25% lesson progress after 7 days. It returns learner and instructor contact details, enrollment/course IDs, progress, last activity, expiry, and a `risk_reason`. `limit` defaults to 100 and is capped at 500; `offset` defaults to 0 and is capped at 100,000; `inactive_days` accepts 1–90.
 
@@ -684,6 +694,14 @@ Tutor-only for courses assigned to that tutor; Admins see all courses. Returns c
 ### `GET /analytics/admin/`
 
 Admin-only platform dashboard data. Returns role and course-status totals, enrollment status counts, learning and community totals, quiz pass rate, XP, certificates, and rating aggregates. The monthly activity series covers the current and previous 11 calendar months. The database function verifies the Admin role and returns aggregates only; it does not expose profile data.
+
+### `GET /analytics/admin/tutors/` and `GET /analytics/admin/students/`
+
+Admin-only paginated reports. Both accept `limit` (1–500, default 100) and `offset` (0–100,000, default 0). Tutor rows include course totals, published courses, enrolled students, completed enrollments, average lesson progress, and pending submissions. Student rows include total, active, and completed enrollments, lessons completed, quiz attempts/passes, certificates, XP, and the most recent learning or community activity.
+
+### `GET /admin/audit-logs/` and `PATCH /admin/users/{user_id}/role/`
+
+Audit logs accept `limit` (1–500, default 50), `offset` (0–100,000, default 0), and optional exact `action` and `entity_type` filters. Events are recorded transactionally for Admin-attributed changes to roles, courses, categories, course content, enrollments, submissions/grading, community items, certificates, and XP policy; before/after snapshots omit private file URLs, answer keys, and content bodies. Role updates accept only `Student`, `Tutor`, or `Admin` and are recorded in the same transaction. An Admin cannot change their own role or demote the last remaining Admin.
 
 ### Admin follow-up analytics
 
