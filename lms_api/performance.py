@@ -1,4 +1,5 @@
 import logging
+import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
 from time import perf_counter
@@ -14,6 +15,18 @@ _request_queries: ContextVar[list[tuple[str, float]] | None] = ContextVar(
     'lms_api_request_queries',
     default=None,
 )
+
+
+class RequestContextMiddleware:
+    def __init__(self, get_response: Callable[[HttpRequest], HttpResponseBase]) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest) -> HttpResponseBase:
+        request_id = request.headers.get('X-Request-ID', '').strip() or str(uuid.uuid4())
+        request.request_id = request_id
+        response = self.get_response(request)
+        response['X-Request-ID'] = request_id
+        return response
 
 
 def _record_postgrest_query(target: str, elapsed_ms: float) -> None:

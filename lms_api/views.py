@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta
 from functools import wraps
 from json import JSONDecodeError
@@ -497,7 +498,30 @@ def health(request):
             status=405,
             headers={'Allow': 'GET'},
         )
-    return JsonResponse({'status': 'ok'})
+    return JsonResponse({
+        'status': 'ok',
+        'component': 'django',
+        'supabase': 'not_checked',
+    })
+
+
+@api_errors
+def readiness(request):
+    if request.method != 'GET':
+        return JsonResponse(
+            {'error': 'Method not allowed.'},
+            status=405,
+            headers={'Allow': 'GET'},
+        )
+    try:
+        client = get_supabase_client()
+        client.table('course').select('id').limit(1).execute()
+    except (APIError, SupabaseConfigurationError, AuthApiError):
+        return JsonResponse(
+            {'status': 'not_ready', 'component': 'supabase'},
+            status=503,
+        )
+    return JsonResponse({'status': 'ready', 'component': 'django-supabase'})
 
 
 @api_errors
@@ -515,7 +539,13 @@ def courses(request):
             query = query.in_('status', list(dict.fromkeys(statuses)))
         response = query.order('created_at', desc=True).limit(50).execute()
         results = _attach_course_rating_summaries(client, response.data)
-        return JsonResponse({'results': results}, status=200)
+        response = JsonResponse({'results': results}, status=200)
+        if not authorization and request.GET.get('status') is None:
+            response['Cache-Control'] = 'public, max-age=5, must-revalidate'
+            response['Vary'] = 'Authorization, Accept-Encoding'
+        else:
+            response['Cache-Control'] = 'private, no-store'
+        return response
 
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
@@ -542,7 +572,9 @@ def courses(request):
             payload['weekly_plan'],
         )
     response = client.table('course').insert(record).execute()
-    return JsonResponse({'course': response.data[0]}, status=201)
+    response = JsonResponse({'course': response.data[0]}, status=201)
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 @api_errors
@@ -582,7 +614,9 @@ def course_detail(request, course_id: str):
     )
     if not response.data:
         raise ApiProblem(404, 'Course not found or you do not have permission to update it.')
-    return JsonResponse({'course': response.data[0]})
+    response_json = JsonResponse({'course': response.data[0]})
+    response_json['Cache-Control'] = 'private, no-store'
+    return response_json
 
 
 def _attach_course_rating_summaries(client, courses: list[dict]) -> list[dict]:
@@ -743,6 +777,14 @@ def course_instructor(request, course_id: str):
 def enrollments(request):
     client, profile = _authenticated_user(request)
     if request.method == 'GET':
+        raw_limit = request.GET.get('limit', '50')
+        raw_offset = request.GET.get('offset', '0')
+        if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 200:
+            raise ApiProblem(400, 'limit must be an integer between 1 and 200.')
+        if not raw_offset.isascii() or not raw_offset.isdigit() or int(raw_offset) > 100000:
+            raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
+        limit = int(raw_limit)
+        offset = int(raw_offset)
         course_id = request.GET.get('course_id')
         if course_id:
             course_id = _uuid(course_id, 'course_id')
@@ -767,7 +809,7 @@ def enrollments(request):
         if role != 'tutor' or course_ids:
             query = (
                 client.table('enrollment')
-                .select(enrollment_fields)
+                .select(enrollment_fields, count='exact')
             )
             if role == 'student':
                 query = query.eq('user_id', profile['id'])
@@ -778,21 +820,35 @@ def enrollments(request):
             response = query.order(
                 'attempt_number' if role == 'student' else 'created_at',
                 desc=True,
+            )
+            response = response.order('id', desc=True).range(
+                offset,
+                offset + limit - 1,
             ).execute()
             rows = response.data
+            count = getattr(response, 'count', None)
+            total = count if isinstance(count, int) else 0
+        else:
+            total = 0
 
         learner_rows = []
         if role == 'tutor':
             learner_response = (
                 client.table('enrollment')
-                .select(enrollment_fields)
+                .select(enrollment_fields, count='exact')
                 .eq('user_id', profile['id'])
             )
             if course_id:
                 learner_response = learner_response.eq('course_id', course_id)
             learner_response = learner_response.order(
                 'attempt_number', desc=True,
+            ).order('id', desc=True).range(
+                offset,
+                offset + limit - 1,
             ).execute()
+            if total == 0:
+                count = getattr(learner_response, 'count', None)
+                total = count if isinstance(count, int) else 0
             latest_by_course = {}
             for row in learner_response.data:
                 latest_by_course.setdefault(row['course_id'], row)
@@ -832,8 +888,12 @@ def enrollments(request):
                 if row['id'] not in learner_enrollment_ids:
                     continue
                 starts_at = _parse_datetime(row['starts_at'], 'enrollment starts_at')
+                snapshot = _sanitize_weekly_plan_references(
+                    client,
+                    row['weekly_plan_snapshot'] or [],
+                )
                 released_plans_by_enrollment[row['id']] = _released_weekly_plan(
-                    row['weekly_plan_snapshot'],
+                    snapshot,
                     starts_at,
                     now,
                 )
@@ -854,7 +914,10 @@ def enrollments(request):
             expires_at = _parse_datetime(row['expires_at'], 'enrollment expires_at')
             weekly_plan = released_plans_by_enrollment.get(
                 row['id'],
-                row['weekly_plan_snapshot'],
+                _sanitize_weekly_plan_references(
+                    client,
+                    row['weekly_plan_snapshot'] or [],
+                ),
             )
             if row.get('completed_at'):
                 status = 'Completed'
@@ -888,7 +951,12 @@ def enrollments(request):
                 'weekly_plan_total_weeks': len(row['weekly_plan_snapshot']),
                 'completed_task_ids': completed_task_ids,
             })
-        return JsonResponse({'results': results})
+        return JsonResponse({
+            'total': total,
+            'limit': limit,
+            'offset': offset,
+            'results': results,
+        })
 
     _require_role(profile, 'student', 'tutor', 'admin')
     payload = _json_body(request)
@@ -942,6 +1010,7 @@ def _curriculum_task_completion(
     if not direct_lesson_ids and not module_ids:
         return linked_task_ids, auto_completed_task_ids
 
+
     lessons_by_module = {}
     if module_ids:
         lesson_rows = (
@@ -989,6 +1058,67 @@ def _curriculum_task_completion(
                         auto_completed_task_ids[enrollment_id].add(task['id'])
 
     return linked_task_ids, auto_completed_task_ids
+
+
+def _sanitize_weekly_plan_references(
+    client,
+    plan: list[dict],
+) -> list[dict]:
+    if not plan:
+        return []
+    tasks = [
+        task
+        for week in plan
+        for task in week.get('tasks', [])
+        if isinstance(task, dict)
+    ]
+    module_ids = {
+        str(task['module_id'])
+        for task in tasks
+        if task.get('module_id')
+    }
+    lesson_ids = {
+        str(task['lesson_id'])
+        for task in tasks
+        if task.get('lesson_id')
+    }
+    if not module_ids:
+        return plan
+
+    saved_modules = {
+        str(row['id'])
+        for row in client.table('module')
+        .select('id')
+        .in_('id', list(module_ids))
+        .execute()
+        .data
+    }
+    saved_lesson_modules = {}
+    if lesson_ids:
+        saved_lesson_modules = {
+            str(row['id']): str(row['module_id'])
+            for row in client.table('lesson')
+            .select('id,module_id')
+            .in_('id', list(lesson_ids))
+            .execute()
+            .data
+        }
+
+    sanitized = []
+    for week in plan:
+        kept_tasks = []
+        for task in week.get('tasks', []):
+            if not isinstance(task, dict):
+                continue
+            module_id = task.get('module_id')
+            lesson_id = task.get('lesson_id')
+            if module_id and str(module_id) not in saved_modules:
+                continue
+            if lesson_id and saved_lesson_modules.get(str(lesson_id)) != str(module_id):
+                continue
+            kept_tasks.append(task)
+        sanitized.append({**week, 'tasks': kept_tasks})
+    return sanitized
 
 
 def _parse_datetime(value, field: str):

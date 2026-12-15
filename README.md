@@ -37,6 +37,16 @@ The deployed Django app runs as Vercel Functions, while LMS data is stored in Su
 | `CORS_ALLOWED_ORIGINS` | Exact frontend origins, comma-separated, including `https://` and excluding trailing slashes. Include Student, Tutor, and Admin origins as applicable. |
 | `CSRF_TRUSTED_ORIGINS` | Exact trusted origins for Django cookie-based pages such as `/admin/`, comma-separated. |
 
+Optional Supabase network controls:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SUPABASE_POSTGREST_TIMEOUT` | `15` seconds | PostgREST request timeout |
+| `SUPABASE_STORAGE_TIMEOUT` | `20` seconds | Storage request timeout |
+| `SUPABASE_FUNCTION_TIMEOUT` | `5` seconds | RPC function request timeout |
+| `DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE` | `20 MB` | Maximum in-memory request body |
+| `DJANGO_FILE_UPLOAD_MAX_MEMORY_SIZE` | `20 MB` | Maximum in-memory uploaded file |
+
 Set `CORS_ALLOWED_ORIGINS` and `CSRF_TRUSTED_ORIGINS` separately for each deployment environment if Preview frontends use different domains. The API's bearer-token routes do not rely on cookie-based CSRF. Supabase owns LMS data and uploaded files; do not rely on Vercel's local filesystem or SQLite for persistent data.
 
 After deployment, verify `/`, `/api/health/`, and `/api/docs/`, then test authenticated calls from each frontend origin. Run and verify all SQL migrations against the same Supabase project before directing production traffic.

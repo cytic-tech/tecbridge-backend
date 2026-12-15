@@ -8,7 +8,8 @@ from django.test import Client as DjangoClient, TestCase, override_settings
 from django.utils import timezone
 from postgrest.exceptions import APIError
 
-from .supabase_client import get_supabase_client
+from . import supabase_client
+from .supabase_client import SupabaseConfigurationError, get_supabase_client
 from .views import (
     ApiProblem,
     TUTOR_COURSE_FIELDS,
@@ -30,7 +31,7 @@ class FakePostgrestQuery:
         self.end = None
         self.max_rows = None
 
-    def select(self, fields):
+    def select(self, fields, count=None):
         self.selected_fields = fields
         return self
 
@@ -730,6 +731,48 @@ class LmsApiTests(TestCase):
         )
 
     @patch('lms_api.workflow_views._authenticated_user')
+    def test_tutor_certificate_list_is_scoped_to_owned_courses(self, authenticated_user):
+        tutor_id, owned_course_id = str(uuid4()), str(uuid4())
+        certificate = {
+            'id': str(uuid4()),
+            'user_id': str(uuid4()),
+            'course_id': owned_course_id,
+            'issued_at': '2026-12-01T10:00:00+00:00',
+        }
+        owned_query = MagicMock()
+        owned_query.select.return_value = owned_query
+        owned_query.eq.return_value = owned_query
+        owned_query.execute.return_value = SimpleNamespace(data=[{'id': owned_course_id}])
+        certificate_query = MagicMock()
+        certificate_query.select.return_value = certificate_query
+        certificate_query.in_.return_value = certificate_query
+        certificate_query.order.return_value = certificate_query
+        certificate_query.range.return_value = certificate_query
+        certificate_query.execute.return_value = SimpleNamespace(
+            data=[certificate],
+            count=1,
+        )
+        course_query = MagicMock()
+        course_query.select.return_value = course_query
+        course_query.in_.return_value = course_query
+        course_query.limit.return_value = course_query
+        course_query.execute.return_value = SimpleNamespace(data=[{
+            'id': owned_course_id,
+            'title': 'Owned course',
+            'slug': 'owned-course',
+        }])
+        client = MagicMock()
+        client.table.side_effect = [owned_query, certificate_query, course_query]
+        authenticated_user.return_value = (client, {'id': tutor_id, 'role': 'Tutor'})
+
+        response = self.client.get('/api/certificates/?limit=25&offset=10')
+
+        self.assertEqual(response.status_code, 200)
+        owned_query.eq.assert_called_once_with('instructor_id', tutor_id)
+        certificate_query.in_.assert_called_once_with('course_id', [owned_course_id])
+        certificate_query.range.assert_called_once_with(10, 34)
+
+    @patch('lms_api.workflow_views._authenticated_user')
     def test_student_can_retrieve_certificate_without_current_enrollment(self, authenticated_user):
         user_id, course_id = str(uuid4()), str(uuid4())
         certificate = {
@@ -762,6 +805,9 @@ class LmsApiTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
+            'total': 0,
+            'limit': 50,
+            'offset': 0,
             'results': [{
                 **certificate,
                 'course_title': 'Networking Basics',
@@ -1051,6 +1097,7 @@ class LmsApiTests(TestCase):
         })
 
     def test_supabase_access_token_is_used_by_storage_client(self):
+        supabase_client._client_cache.clear()
         with (
             patch.dict('os.environ', {
                 'SUPABASE_URL': 'https://example.supabase.co',
@@ -1069,6 +1116,24 @@ class LmsApiTests(TestCase):
             'Bearer user-access-token',
         )
         client.postgrest.auth.assert_called_once_with('user-access-token')
+
+    def test_supabase_client_is_reused_for_repeated_access_token(self):
+        supabase_client._client_cache.clear()
+        with (
+            patch.dict('os.environ', {
+                'SUPABASE_URL': 'https://example.supabase.co',
+                'SUPABASE_ANON_KEY': 'anon-key',
+            }),
+            patch('lms_api.supabase_client.create_client') as create_client,
+        ):
+            client = MagicMock()
+            create_client.return_value = client
+
+            get_supabase_client('cached-access-token')
+            get_supabase_client('cached-access-token')
+
+        self.assertEqual(create_client.call_count, 1)
+        client.postgrest.auth.assert_called_once_with('cached-access-token')
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_profile_image_upload_saves_public_avatar_url(self, authenticated_user):
@@ -1372,6 +1437,7 @@ class LmsApiTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
         self.assertEqual(response.json()['results'][0]['id'], courses[0]['id'])
         course_query.eq.assert_not_called()
         course_query.in_.assert_called_once_with(
@@ -1390,6 +1456,8 @@ class LmsApiTests(TestCase):
         response = self.client.get('/api/courses/')
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Cache-Control'], 'public, max-age=5, must-revalidate')
+        self.assertIn('Authorization', response['Vary'])
         results = response.json()['results']
         self.assertEqual(
             {(course['id'], course['status']) for course in results},
@@ -1401,7 +1469,39 @@ class LmsApiTests(TestCase):
         response = self.client.get('/api/health/')
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {'status': 'ok'})
+        self.assertEqual(response.json(), {
+            'status': 'ok',
+            'component': 'django',
+            'supabase': 'not_checked',
+        })
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_readiness_reports_ready_supabase(self, get_client):
+        client = MagicMock()
+        client.table.return_value.select.return_value.limit.return_value.execute.return_value = SimpleNamespace(
+            data=[{'id': str(uuid4())}]
+        )
+        get_client.return_value = client
+
+        response = self.client.get('/api/ready/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            'status': 'ready',
+            'component': 'django-supabase',
+        })
+
+    @patch('lms_api.views.get_supabase_client')
+    def test_readiness_reports_unconfigured_supabase(self, get_client):
+        get_client.side_effect = SupabaseConfigurationError('missing')
+
+        response = self.client.get('/api/ready/')
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {
+            'status': 'not_ready',
+            'component': 'supabase',
+        })
 
     def test_unsupported_method_returns_json(self):
         response = self.client.post('/api/health/')
@@ -1421,7 +1521,8 @@ class LmsApiTests(TestCase):
             result.in_.return_value = result
             result.order.return_value = result
             result.maybe_single.return_value = result
-            result.execute.return_value = SimpleNamespace(data=data)
+            result.range.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data, count=len(data))
             return result
 
         course_query = query([{'id': course_id}])
@@ -1649,7 +1750,8 @@ class LmsApiTests(TestCase):
             result.eq.return_value = result
             result.in_.return_value = result
             result.order.return_value = result
-            result.execute.return_value = SimpleNamespace(data=data)
+            result.range.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data, count=len(data))
             return result
 
         rows = [
@@ -1771,7 +1873,8 @@ class LmsApiTests(TestCase):
             result.eq.return_value = result
             result.in_.return_value = result
             result.order.return_value = result
-            result.execute.return_value = SimpleNamespace(data=data)
+            result.range.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data, count=len(data))
             return result
 
         enrollment_query = query([enrollment_row(8), enrollment_row(1)])
@@ -1824,7 +1927,8 @@ class LmsApiTests(TestCase):
             result.eq.return_value = result
             result.in_.return_value = result
             result.order.return_value = result
-            result.execute.return_value = SimpleNamespace(data=data)
+            result.range.return_value = result
+            result.execute.return_value = SimpleNamespace(data=data, count=len(data))
             return result
 
         enrollment_query = query([{
@@ -1881,10 +1985,15 @@ class LmsApiTests(TestCase):
             {'lesson_id': lesson_two, 'completed_at': now.isoformat()},
             {'lesson_id': lesson_three, 'completed_at': None},
         ])
+        module_query = query([
+            {'id': module_one},
+            {'id': module_two},
+        ])
         client = MagicMock()
         client.table.side_effect = lambda name: {
             'enrollment': enrollment_query,
             'enrollment_weekly_task_progress': task_progress_query,
+            'module': module_query,
             'lesson': lesson_query,
             'lesson_progress': lesson_progress_query,
         }[name]
@@ -2578,6 +2687,39 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.json()['submission'], submission)
         upload_to_storage.assert_called_once()
         insert.assert_called_once()
+
+    @patch.dict('os.environ', {
+        'SUPABASE_URL': 'https://project.supabase.co',
+    })
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._require_course_learner_or_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_assignment_submission_rejects_untrusted_https_url(
+        self,
+        authenticated_user,
+        learner_or_staff,
+        get_one,
+        course_for_module,
+        insert,
+    ):
+        user_id, assignment_id, module_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+        get_one.return_value = {'id': assignment_id, 'module_id': module_id}
+        course_for_module.return_value = str(uuid4())
+        learner_or_staff.return_value = True
+
+        response = self.client.post(
+            f'/api/assignments/{assignment_id}/submissions/',
+            data={'upload_url': 'https://untrusted.example/work.pdf'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        insert.assert_not_called()
 
     @patch('lms_api.workflow_views._authenticated_client')
     def test_tutor_learner_lesson_completion_uses_database_workflow(

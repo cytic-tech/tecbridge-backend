@@ -94,6 +94,8 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.gzip.GZipMiddleware',
+    'lms_api.performance.RequestContextMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -191,6 +193,13 @@ USE_TZ = True
 
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
+DATA_UPLOAD_MAX_MEMORY_SIZE = int(
+    os.environ.get('DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE', str(20 * 1024 * 1024))
+)
+FILE_UPLOAD_MAX_MEMORY_SIZE = int(
+    os.environ.get('DJANGO_FILE_UPLOAD_MAX_MEMORY_SIZE', str(20 * 1024 * 1024))
+)
+SECURE_REFERRER_POLICY = 'same-origin'
 
 
 # Email

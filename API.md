@@ -716,3 +716,85 @@ These endpoints include actionable resource IDs, but do not modify learner recor
 API errors use `{"error": "message"}`. `400` means invalid input, `401` missing/invalid token, `403` forbidden, `404` inaccessible/missing resource, `409` duplicate or incomplete prerequisite (such as certificate eligibility), `502` Supabase request failure, and `503` missing Supabase configuration. The API maps database constraint conflicts to `409`.
 
 The API uses the user's Supabase token and RLS, but no live Supabase project is configured by these local tests. Apply all migrations in `supabase/migrations/` to a test Supabase project and test with separate Student, Tutor, and Admin accounts before production deployment. The API does not expose a login endpoint; Supabase Auth is the login provider.
+
+## 11. Health, readiness, caching, and operational safeguards
+
+### Health endpoints
+
+- `GET /api/health/` is a process liveness endpoint. It confirms that Django can build and return a response; it does not query Supabase.
+- `GET /api/ready/` is a readiness endpoint. It performs a bounded Supabase query and returns `503` when the project is not configured or Supabase is unavailable.
+
+Use liveness and readiness differently in deployment:
+
+- Liveness: restart an unhealthy Django process.
+- Readiness: stop routing new traffic while Supabase is unavailable.
+
+### Request and upload safeguards
+
+- Every API response includes `X-Request-ID`; clients may supply `X-Request-ID`, otherwise Django creates one.
+- Supabase PostgREST, Storage, and RPC calls have bounded SDK timeouts.
+- Django limits in-memory request and uploaded-file data through configurable size settings.
+- The API does not log bearer tokens or Cache-Control user-specific responses.
+- Public course catalog responses are cacheable for five seconds and vary by authorization and accepted encoding. Authenticated and filtered course responses are private and non-cacheable.
+- Course mutations return `Cache-Control: private, no-store`.
+
+### Pagination contracts
+
+- `GET /enrollments/` accepts `limit` (1–200, default 50) and `offset` (0–100,000) and returns `total`, `limit`, `offset`, and `results`.
+- `GET /certificates/` accepts `limit` (1–200, default 50) and `offset` (0–100,000) and returns `total`, `limit`, `offset`, and `results`.
+- Students receive only their certificates.
+- Tutors receive certificates only for courses assigned to them.
+- Admins receive platform-wide certificates.
+
+### Weekly-plan and curriculum integrity
+
+Enrollment snapshots are sanitized when returned. Tasks linked to deleted or reassigned modules or lessons are omitted from the live response and excluded from automatic curriculum completion checks. Course plan references are validated at course creation/update time.
+
+## 12. Supabase Auth verification matrix
+
+Supabase Auth remains the login provider. Live verification requires separate accounts and a configured Supabase project, but no login implementation is added to Django.
+
+| Scenario | Required result |
+|---|---|
+| Student signup with valid email and password | Confirmation behavior follows project Auth settings; no Admin role is assigned |
+| Tutor signup metadata | Public profile receives `Tutor` role |
+| Admin signup metadata | Public profile remains `Student`; Admin access requires trusted assignment |
+| Missing or expired bearer token | `401` |
+| Valid token for an account without a profile | `403` |
+| Password login after confirmation | Returns Supabase session; API accepts the access token |
+| Password recovery | Supabase handles the recovery link and password update |
+| Confirmation resend | Supabase handles delivery; UI reports request success or failure |
+| Last Admin demotion | Rejected by database protection |
+
+## 13. End-to-end smoke-test scenarios
+
+Before production, run these against a staging Supabase project with separate Student, Tutor, and Admin accounts:
+
+| Scenario | Required result |
+|---|---|
+| Student rates an uncompleted course | Rejected |
+| Student reads or edits another student's submission | Rejected |
+| Tutor manages another tutor's course | Rejected |
+| Tutor lists certificates | Only assigned-course certificates are returned |
+| Expired enrollment submits a quiz | Rejected |
+| Quiz is submitted twice | One controlled attempt/session result |
+| Assignment is graded twice | XP is idempotent and never duplicated |
+| Last Admin is demoted | Rejected and audit state remains consistent |
+| Published course is cancelled | Public catalog stops returning current published course data within cache TTL |
+| Linked module or lesson is deleted | Weekly-plan response omits stale task references |
+| Assignment URL is external or contains credentials | Rejected |
+| Assignment file upload succeeds and database insert fails | Uploaded object is cleaned up |
+| Supabase is unavailable | `/api/ready/` returns `503`; `/api/health/` remains process liveness |
+| Signed resource URL expires | Learners are not granted unauthorized access |
+| Confirmation or recovery link is incomplete | User receives clear Auth/UI failure feedback |
+
+## 14. Recommended implementation priority
+
+1. Apply and verify all Supabase migrations in a staging project.
+2. Run role-isolation tests for Student, Tutor, and Admin accounts.
+3. Run live health/readiness, Storage, quiz, assignment, certificate, and enrollment smoke tests.
+4. Verify all migration triggers and RLS policies after the smoke tests.
+5. Add deployment monitoring for `/api/ready/`, Supabase RPC latency, Storage failures, and request IDs.
+6. Add real end-to-end browser automation around login, course discovery, enrollment, learning, quizzes, assignments, certificates, and reports.
+7. Add rate limiting at the reverse proxy or deployment edge when traffic volume establishes a need.
+8. Add centralized metrics and alerting after baseline RPC and HTTP latency is captured.

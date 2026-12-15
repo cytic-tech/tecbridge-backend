@@ -1,6 +1,8 @@
 import logging
+import os
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from django.core.files.uploadedfile import TemporaryUploadedFile, UploadedFile
@@ -1167,6 +1169,17 @@ def assignment_submissions(request: HttpRequest, assignment_id: str):
     else:
         payload = _allowed(_json_body(request), {'upload_url'}, 'submission')
         upload_url = _body_string(payload, 'upload_url')
+        if not upload_url.startswith('/') and not re.match(r'^https://', upload_url, re.I):
+            raise ApiProblem(400, 'upload_url must be an HTTPS URL or a Supabase Storage path.')
+        if re.match(r'^https://', upload_url, re.I):
+            parsed = urlsplit(upload_url)
+            if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ApiProblem(400, 'upload_url must not contain credentials or URL fragments.')
+            supabase_url = os.environ.get('SUPABASE_URL', '').strip()
+            if supabase_url:
+                supabase_host = urlsplit(supabase_url).hostname
+                if parsed.hostname != supabase_host:
+                    raise ApiProblem(400, 'upload_url must point to the configured Supabase project.')
     if len(upload_url) > 2048:
         if storage_path:
             _remove_storage_object(client, ASSIGNMENT_SUBMISSIONS_BUCKET, storage_path)
@@ -1492,23 +1505,56 @@ def certificates(request: HttpRequest):
     client, profile = _authenticated_user(request)
     role = str(profile.get('role', '')).strip().lower()
     if request.method == 'GET':
+        raw_limit = request.GET.get('limit', '50')
+        raw_offset = request.GET.get('offset', '0')
+        if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 200:
+            raise ApiProblem(400, 'limit must be an integer between 1 and 200.')
+        if not raw_offset.isascii() or not raw_offset.isdigit() or int(raw_offset) > 100000:
+            raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
+        limit = int(raw_limit)
+        offset = _admin_analytics_offset(request)
         if role == 'student':
-            rows = _all_rows(
+            query = (
                 client.table('certificate')
-                .select('id,course_id,user_id,issued_at')
+                .select('id,course_id,user_id,issued_at', count='exact')
                 .eq('user_id', profile['id'])
-                .order('issued_at', desc=True)
-                .limit(200)
             )
-        elif role in {'tutor', 'admin'}:
-            rows = _all_rows(
+        elif role == 'tutor':
+            owned_courses = (
+                client.table('course')
+                .select('id')
+                .eq('instructor_id', profile['id'])
+                .execute()
+                .data
+            )
+            course_ids = [course['id'] for course in owned_courses]
+            if not course_ids:
+                return JsonResponse({
+                    'total': 0,
+                    'limit': limit,
+                    'offset': offset,
+                    'results': [],
+                })
+            query = (
                 client.table('certificate')
-                .select('id,course_id,user_id,issued_at')
-                .order('issued_at', desc=True)
-                .limit(500)
+                .select('id,course_id,user_id,issued_at', count='exact')
+                .in_('course_id', course_ids)
+            )
+        elif role == 'admin':
+            query = (
+                client.table('certificate')
+                .select('id,course_id,user_id,issued_at', count='exact')
             )
         else:
             raise ApiProblem(403, 'You do not have permission to perform this action.')
+        response = (
+            query.order('issued_at', desc=True)
+            .range(offset, offset + limit - 1)
+            .execute()
+        )
+        rows = response.data
+        count = getattr(response, 'count', None)
+        total = count if isinstance(count, int) else 0
         course_ids = list({row['course_id'] for row in rows})
         if course_ids:
             courses = (
@@ -1528,7 +1574,12 @@ def certificates(request: HttpRequest):
                 }
                 for row in rows
             ]
-        return JsonResponse({'results': rows})
+        return JsonResponse({
+            'total': total,
+            'limit': limit,
+            'offset': offset,
+            'results': rows,
+        })
 
     _require_role(profile, 'tutor', 'admin')
     payload = _allowed(_json_body(request), {'course_id', 'user_id'}, 'certificate')
