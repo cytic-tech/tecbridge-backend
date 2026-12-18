@@ -106,8 +106,8 @@ MIDDLEWARE = [
 
 if DEBUG:
     INSTALLED_APPS.append('debug_toolbar')
-    MIDDLEWARE.insert(2, 'debug_toolbar.middleware.DebugToolbarMiddleware')
-    MIDDLEWARE.insert(3, 'lms_api.performance.ApiPerformanceMiddleware')
+    MIDDLEWARE.insert(3, 'debug_toolbar.middleware.DebugToolbarMiddleware')
+    MIDDLEWARE.insert(4, 'lms_api.performance.ApiPerformanceMiddleware')
     INTERNAL_IPS = ['127.0.0.1']
     LOGGING = {
         'version': 1,

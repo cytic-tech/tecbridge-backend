@@ -11,6 +11,7 @@ from django.http import HttpRequest, JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from httpx import TransportError
 from postgrest.exceptions import APIError
 from storage3.exceptions import StorageApiError
 from supabase_auth.errors import AuthApiError
@@ -58,6 +59,12 @@ def api_errors(view):
             return JsonResponse({'error': error.message}, status=error.status)
         except AuthApiError:
             return JsonResponse({'error': 'Invalid or expired access token.'}, status=401)
+        except TransportError:
+            logger.exception('Supabase transport request failed.')
+            return JsonResponse(
+                {'error': 'The database connection could not be completed.'},
+                status=502,
+            )
         except APIError as error:
             logger.exception('Supabase request failed.')
             if error.code in {'401', 'PGRST301'}:
@@ -128,6 +135,8 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/admin/audit-logs/'},
             {'method': 'GET, POST', 'path': '/api/categories/'},
             {'method': 'PATCH, DELETE', 'path': '/api/categories/{category_id}/'},
+            {'method': 'GET', 'path': '/api/features/learning-paths/'},
+            {'method': 'GET', 'path': '/api/features/learning-paths/{slug}/'},
             {'method': 'POST', 'path': '/api/uploads/profile-image/'},
             {'method': 'GET, POST', 'path': '/api/courses/'},
             {'method': 'GET, PATCH', 'path': '/api/courses/{course_id}/'},
@@ -162,6 +171,8 @@ def api_root(request):
             {'method': 'GET, POST', 'path': '/api/lessons/{lesson_id}/comments/'},
             {'method': 'PATCH, DELETE', 'path': '/api/comments/{comment_id}/'},
             {'method': 'GET, POST', 'path': '/api/certificates/'},
+            {'method': 'GET', 'path': '/api/certificates/{certificate_id}/verify/'},
+            {'method': 'GET', 'path': '/api/certificates/{certificate_id}/qr/'},
             {'method': 'GET', 'path': '/api/xp/'},
             {'method': 'GET, PUT', 'path': '/api/xp/settings/'},
             {'method': 'GET', 'path': '/api/analytics/student/'},
@@ -307,7 +318,7 @@ def _token(request: HttpRequest) -> str:
 
 def _authenticated_user(request: HttpRequest):
     client = get_supabase_client(_token(request))
-    response = client.rpc('get_current_lms_profile').execute()
+    response = client.rpc('get_current_lms_profile', get=True).execute()
     profile = response.data if response is not None else None
     if not profile:
         raise ApiProblem(403, 'A Techbridge profile is required for this account.')
@@ -639,6 +650,7 @@ def _course_rating_summaries(client, course_ids: list[str]) -> dict[str, dict]:
     rows = client.rpc(
         'get_course_rating_summaries',
         {'p_course_ids': course_ids},
+        get=True,
     ).execute().data
     return {
         str(row['course_id']): {
@@ -653,6 +665,7 @@ def _public_course_rating_notes(client, course_id: str) -> list[dict]:
     return client.rpc(
         'get_course_rating_notes',
         {'p_course_id': course_id},
+        get=True,
     ).execute().data
 
 
@@ -766,6 +779,7 @@ def course_instructor(request, course_id: str):
     rows = client.rpc(
         'get_public_course_instructor',
         {'p_course_id': course_id},
+        get=True,
     ).execute().data
     if not rows:
         raise ApiProblem(404, 'Course or instructor not found.')
@@ -891,6 +905,7 @@ def enrollments(request):
                 snapshot = _sanitize_weekly_plan_references(
                     client,
                     row['weekly_plan_snapshot'] or [],
+                    row['course_id'],
                 )
                 released_plans_by_enrollment[row['id']] = _released_weekly_plan(
                     snapshot,
@@ -912,13 +927,14 @@ def enrollments(request):
             timeframe_days = row['timeframe_days']
             original_deadline = starts_at + timedelta(days=timeframe_days)
             expires_at = _parse_datetime(row['expires_at'], 'enrollment expires_at')
-            weekly_plan = released_plans_by_enrollment.get(
-                row['id'],
-                _sanitize_weekly_plan_references(
+            if row['id'] in released_plans_by_enrollment:
+                weekly_plan = released_plans_by_enrollment[row['id']]
+            else:
+                weekly_plan = _sanitize_weekly_plan_references(
                     client,
                     row['weekly_plan_snapshot'] or [],
-                ),
-            )
+                    row['course_id'],
+                )
             if row.get('completed_at'):
                 status = 'Completed'
             elif now >= expires_at:
@@ -1063,6 +1079,7 @@ def _curriculum_task_completion(
 def _sanitize_weekly_plan_references(
     client,
     plan: list[dict],
+    course_id: str,
 ) -> list[dict]:
     if not plan:
         return []
@@ -1082,17 +1099,9 @@ def _sanitize_weekly_plan_references(
         for task in tasks
         if task.get('lesson_id')
     }
-    if not module_ids:
+    if not module_ids and not lesson_ids:
         return plan
 
-    saved_modules = {
-        str(row['id'])
-        for row in client.table('module')
-        .select('id')
-        .in_('id', list(module_ids))
-        .execute()
-        .data
-    }
     saved_lesson_modules = {}
     if lesson_ids:
         saved_lesson_modules = {
@@ -1103,6 +1112,18 @@ def _sanitize_weekly_plan_references(
             .execute()
             .data
         }
+    referenced_module_ids = module_ids | set(saved_lesson_modules.values())
+    saved_modules = set()
+    if referenced_module_ids:
+        saved_modules = {
+            str(row['id'])
+            for row in client.table('module')
+            .select('id')
+            .eq('course_id', course_id)
+            .in_('id', list(referenced_module_ids))
+            .execute()
+            .data
+        }
 
     sanitized = []
     for week in plan:
@@ -1110,12 +1131,18 @@ def _sanitize_weekly_plan_references(
         for task in week.get('tasks', []):
             if not isinstance(task, dict):
                 continue
-            module_id = task.get('module_id')
+            module_id = str(task['module_id']) if task.get('module_id') else None
             lesson_id = task.get('lesson_id')
-            if module_id and str(module_id) not in saved_modules:
+            if module_id and module_id not in saved_modules:
                 continue
-            if lesson_id and saved_lesson_modules.get(str(lesson_id)) != str(module_id):
-                continue
+            if lesson_id:
+                saved_module_id = saved_lesson_modules.get(str(lesson_id))
+                if saved_module_id is None or saved_module_id not in saved_modules:
+                    continue
+                if module_id and saved_module_id != module_id:
+                    continue
+                if module_id is None:
+                    task = {**task, 'module_id': saved_module_id}
             kept_tasks.append(task)
         sanitized.append({**week, 'tasks': kept_tasks})
     return sanitized

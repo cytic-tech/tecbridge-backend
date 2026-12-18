@@ -215,6 +215,42 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         </article>
 
         <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/features/learning-paths/</code><span class="auth-badge">Public</span></div>
+          <p>Lists published learning paths with ordered published courses. Featured paths are listed first; unpublished paths and courses are excluded by Supabase row-level security.</p>
+          <div class="code-block">
+            <div class="code-title">200 · RESPONSE</div>
+            <pre><code>{
+  "results": [
+    {
+      "id": "uuid",
+      "slug": "cloud-foundations",
+      "title": "Cloud Foundations",
+      "description": "A guided cloud track.",
+      "summary": "Build cloud skills.",
+      "category": "Cloud",
+      "duration": "8 weeks",
+      "level": "Beginner",
+      "featured": true,
+      "skills": ["Cloud architecture"],
+      "position": 1,
+      "courses": [
+        {
+          "id": "uuid",
+          "title": "Cloud Essentials",
+          "slug": "cloud-essentials",
+          "summary": "Cloud basics.",
+          "level": "Fundamental"
+        }
+      ],
+      "course_count": 1
+    }
+  ]
+}</code></pre>
+          </div>
+          <p><code>GET /api/features/learning-paths/{slug}/</code> returns one published path; unknown or unpublished slugs return <code>404</code>. Path and course ordering is managed in Supabase.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
           <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/courses/</code><span class="auth-badge auth-required">Tutor or Admin</span></div>
           <p>Creates a course. Tutors are assigned as the instructor automatically. Admins may optionally provide <code>instructor_id</code>.</p>
           <h3>Request fields</h3>
@@ -395,6 +431,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/discussions/{discussion_id}/posts/</code><br><code>/api/posts/{post_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Participants post and reply; authors or course staff can edit and delete.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/comments/</code><br><code>/api/comments/{comment_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Enrolled students comment on lessons; authors or course staff can moderate.</td></tr>
               <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Courses offering certificates automatically issue one after every lesson is complete; Tutors/Admins can also issue certificates for completed courses.</td></tr>
+              <tr><td><code>/api/certificates/{certificate_id}/verify/</code><br><code>/api/certificates/{certificate_id}/qr/</code></td><td>GET<br>GET</td><td>Publicly verify an issued certificate or retrieve its SVG QR code. Verification returns the recipient name, course title, issue time, and validity.</td></tr>
               <tr><td><code>/api/admin/certificates/</code></td><td>GET</td><td>Admin-only paginated certificate directory and UUID verification; revocation is not supported by the current schema.</td></tr>
               <tr><td><code>/api/admin/users/</code><br><code>/api/admin/users/{user_id}/role/</code></td><td>GET<br>PATCH</td><td>Admin-only profile directory; Admins can update another user's role. Self-demotion and demotion of the last Admin are blocked.</td></tr>
               <tr><td><code>/api/admin/audit-logs/</code></td><td>GET</td><td>Admin-only paginated history of role, course, grading, certificate, and XP-policy changes.</td></tr>
@@ -467,11 +504,13 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>POST /api/discussions/{id}/posts/</code> (participant)</td><td><code>body</code>; optional <code>parent_id</code> in same discussion</td><td><code>post</code>: <code>id, discussion_id, user_id, body, parent_id, created_at</code></td></tr>
               <tr><td><code>POST /api/lessons/{id}/comments/</code> (enrolled Student)</td><td><code>description</code>; optional <code>upload_url</code></td><td><code>comment</code>: <code>id, description, user_id, lesson_id, upload_url, created_at, updated_at</code></td></tr>
               <tr><td><code>POST /api/certificates/</code> (course staff)</td><td><code>course_id</code>, <code>user_id</code></td><td><code>{"certificate": {id,course_id,user_id,issued_at}}</code></td></tr>
+              <tr><td><code>GET /api/certificates/{certificate_id}/verify/</code> (Public)</td><td>Certificate UUID</td><td><code>{"valid":true,"certificate":{certificate_id,recipient_name,course_title,issued_at}}</code></td></tr>
+              <tr><td><code>GET /api/certificates/{certificate_id}/qr/</code> (Public)</td><td>Certificate UUID</td><td>SVG QR code that links to the public verification endpoint.</td></tr>
               <tr><td><code>GET /api/xp/</code> (Student, Tutor, or Admin)</td><td>Optional <code>limit=1..1000</code> and <code>offset=0..100000</code></td><td><code>results[], total_points, total_events, limit, offset</code>; totals cover the complete XP ledger.</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="note"><strong>Course certificates:</strong> Course create/update accepts <code>certificate</code> and <code>certificate_template</code> (`dark-gold-achievement`, `classic-completion`, `blue-achievement`, `navy-excellence`, or `green-achievement`). Enabled courses issue certificates automatically after learners complete every lesson.</p>
+        <p class="note"><strong>Course certificates:</strong> Course create/update accepts <code>certificate</code> and <code>certificate_template</code> (`dark-gold-achievement`, `classic-completion`, `blue-achievement`, `navy-excellence`, or `green-achievement`). Enabled courses issue certificates automatically after learners complete every lesson. All issued certificates include a QR code that publicly verifies the recorded recipient, course, and issue time.</p>
         <p class="note"><strong>Update fields:</strong> Module: <code>title, description, position</code>; lesson: <code>title, position, type, notes, content_url, xp_value</code>; quiz: <code>objectives, xp_value</code>; question: <code>question, question_no</code>; assignment: <code>questions, total_score</code>; discussion: <code>title</code>; post: <code>body</code>; comment: <code>description, upload_url</code>. PATCH accepts one or more listed fields. Delete returns <code>{"deleted":true}</code>.</p>
         <p class="note"><strong>Profile scope:</strong> <code>GET /api/me/</code> reads the caller profile. The profile-image upload route updates only the caller's avatar; other profile editing, account/role administration, and Django login/signup are not available through this API.</p>
         <h3>Read models</h3>

@@ -2,12 +2,16 @@ import logging
 import os
 import re
 from pathlib import Path
+from io import BytesIO
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from django.core.files.uploadedfile import TemporaryUploadedFile, UploadedFile
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.urls import reverse
 from django.utils import timezone
+import qrcode
+from qrcode.image.svg import SvgPathImage
 from postgrest.exceptions import APIError
 from storage3.exceptions import StorageApiError
 
@@ -33,7 +37,7 @@ QUIZ_FIELDS = (
     'id,title,objectives,lesson_id,xp_value,duration_minutes,created_at,updated_at'
 )
 QUESTION_FIELDS = 'id,question,quizzes_id,question_no'
-ASSIGNMENT_FIELDS = 'id,title,questions,module_id,total_score'
+ASSIGNMENT_FIELDS = 'id,title,questions,module_id,total_score,pass_mark'
 UPLOAD_FIELDS = (
     'id,upload_url,user_id,module_id,xp_value,score,created_at,updated_at,assignment_id'
 )
@@ -43,6 +47,9 @@ DISCUSSION_FIELDS = (
 POST_FIELDS = 'id,discussion_id,user_id,body,parent_id,created_at'
 COMMENT_FIELDS = (
     'id,description,user_id,lesson_id,upload_url,created_at,updated_at'
+)
+LEARNING_PATH_FIELDS = (
+    'id,slug,title,description,summary,category,duration,level,featured,skills,position'
 )
 LESSON_TYPES = {'Video', 'Audio', 'Text', 'Pdf', 'PPT'}
 logger = logging.getLogger(__name__)
@@ -288,13 +295,27 @@ def _text(payload: dict, field: str, *, required: bool = False, allow_empty: boo
         raise ApiProblem(400, f'{field} must be a non-empty string.')
 
 
-def _integer(payload: dict, field: str, *, minimum: int = 0, required: bool = False):
+def _integer(
+    payload: dict,
+    field: str,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+    required: bool = False,
+):
     if field not in payload:
         if required:
             raise ApiProblem(400, f'{field} is required.')
         return
     value = payload[field]
-    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        if maximum is not None:
+            raise ApiProblem(400, f'{field} must be an integer between {minimum} and {maximum}.')
         raise ApiProblem(400, f'{field} must be an integer greater than or equal to {minimum}.')
 
 
@@ -544,6 +565,61 @@ def category_detail(request: HttpRequest, category_id: str):
             'id,name,slug,description,created_at,updated_at',
         ),
     })
+
+
+@api_errors
+@api_methods('GET')
+def learning_paths(request: HttpRequest, slug: str | None = None):
+    client = _client(request)
+    query = (
+        client.table('learning_paths')
+        .select(LEARNING_PATH_FIELDS)
+        .eq('is_published', True)
+    )
+    if slug is not None:
+        if re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug) is None:
+            raise ApiProblem(404, 'Learning path not found.')
+        path_rows = query.eq('slug', slug).limit(1).execute().data
+        if not path_rows:
+            raise ApiProblem(404, 'Learning path not found.')
+    else:
+        path_rows = _all_rows(query.order('featured', desc=True).order('position'))
+        if not path_rows:
+            return JsonResponse({'results': []})
+
+    path_ids = [row['id'] for row in path_rows]
+    path_courses = _all_rows(
+        client.table('learning_path_courses')
+        .select('learning_path_id,course_id,position')
+        .in_('learning_path_id', path_ids)
+        .order('position')
+    )
+    course_ids = list({row['course_id'] for row in path_courses})
+    courses = (
+        client.table('course')
+        .select('id,title,slug,summary,level')
+        .in_('id', course_ids)
+        .eq('status', 'Published')
+        .execute()
+        .data
+        if course_ids else []
+    )
+    courses_by_id = {row['id']: row for row in courses}
+    courses_by_path = {path_id: [] for path_id in path_ids}
+    for relation in path_courses:
+        course = courses_by_id.get(relation['course_id'])
+        if course is not None:
+            courses_by_path[relation['learning_path_id']].append(course)
+
+    results = [
+        {
+            **row,
+            'courses': courses_by_path[row['id']],
+            'course_count': len(courses_by_path[row['id']]),
+        }
+        for row in path_rows
+    ]
+    return JsonResponse({'path': results[0]} if slug is not None else {'results': results})
 
 
 @api_errors
@@ -861,6 +937,7 @@ def quiz_questions(request: HttpRequest, quiz_id: str):
         questions = client.rpc(
             'get_lms_quiz_questions',
             {'p_quiz_id': quiz_id},
+            get=True,
         ).execute().data
         return JsonResponse({'results': questions})
     client, profile = _authenticated_user(request)
@@ -1037,7 +1114,7 @@ def module_assignments(request: HttpRequest, module_id: str):
     _require_course_staff(client, profile, course_id)
     payload = _allowed(
         _json_body(request),
-        {'title', 'questions', 'total_score'},
+        {'title', 'questions', 'total_score', 'pass_mark'},
         'assignment',
     )
     if 'title' in payload:
@@ -1045,11 +1122,14 @@ def module_assignments(request: HttpRequest, module_id: str):
     _text(payload, 'questions', required=True)
     if payload.get('total_score') is not None:
         _integer(payload, 'total_score')
+    if payload.get('pass_mark') is not None:
+        _integer(payload, 'pass_mark', maximum=100)
     record = {
         'title': payload.get('title', 'Assignment').strip(),
         'questions': payload['questions'].strip(),
         'module_id': module_id,
         'total_score': payload.get('total_score'),
+        'pass_mark': payload.get('pass_mark') if payload.get('pass_mark') is not None else 50,
     }
     return JsonResponse({
         'assignment': _insert(client, 'assignment', record, ASSIGNMENT_FIELDS),
@@ -1074,7 +1154,7 @@ def assignment_detail(request: HttpRequest, assignment_id: str):
         return JsonResponse({'deleted': True})
     payload = _allowed(
         _json_body(request),
-        {'title', 'questions', 'total_score'},
+        {'title', 'questions', 'total_score', 'pass_mark'},
         'assignment',
     )
     if not payload:
@@ -1083,6 +1163,11 @@ def assignment_detail(request: HttpRequest, assignment_id: str):
     _text(payload, 'questions')
     if payload.get('total_score') is not None:
         _integer(payload, 'total_score')
+    if 'pass_mark' in payload:
+        if payload['pass_mark'] is None:
+            payload['pass_mark'] = 50
+        else:
+            _integer(payload, 'pass_mark', maximum=100)
     if 'title' in payload:
         payload['title'] = payload['title'].strip()
     if 'questions' in payload:
@@ -1240,17 +1325,12 @@ def assignment_submission_detail(request: HttpRequest, submission_id: str):
     submission_id = _uuid(submission_id, 'submission_id')
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
-    payload = _allowed(_json_body(request), {'score', 'xp_value'}, 'submission review')
-    if not payload:
-        raise ApiProblem(400, 'Provide score or xp_value to review the submission.')
-    if 'score' in payload:
-        _integer(payload, 'score')
-    if 'xp_value' in payload:
-        _integer(payload, 'xp_value')
+    payload = _allowed(_json_body(request), {'score'}, 'submission review')
+    _integer(payload, 'score', required=True)
     submission = client.rpc('grade_lms_assignment_submission', {
         'p_submission_id': submission_id,
         'p_score': payload.get('score'),
-        'p_xp_value': payload.get('xp_value'),
+        'p_xp_value': None,
     }).execute().data
     return JsonResponse({'submission': submission})
 
@@ -1586,10 +1666,14 @@ def certificates(request: HttpRequest):
     course_id = _uuid(payload.get('course_id'), 'course_id')
     user_id = _uuid(payload.get('user_id'), 'user_id')
     _require_course_staff(client, profile, course_id)
-    complete = client.rpc('is_lms_course_complete', {
-        'p_user_id': user_id,
-        'p_course_id': course_id,
-    }).execute().data
+    complete = client.rpc(
+        'is_lms_course_complete',
+        {
+            'p_user_id': user_id,
+            'p_course_id': course_id,
+        },
+        get=True,
+    ).execute().data
     if not complete:
         raise ApiProblem(409, 'A certificate can only be issued after all course lessons are complete.')
     certificate_fields = 'id,course_id,user_id,issued_at'
@@ -1616,6 +1700,55 @@ def certificates(request: HttpRequest):
     if not certificate:
         raise ApiProblem(502, 'The database did not return the issued certificate.')
     return JsonResponse({'certificate': certificate}, status=200)
+
+
+def _public_certificate_record(certificate_id: str) -> dict:
+    client = get_supabase_client()
+    rows = client.rpc(
+        'get_public_certificate_verification',
+        {'p_certificate_id': certificate_id},
+        get=True,
+    ).execute().data
+    if not rows:
+        raise ApiProblem(404, 'Certificate not found.')
+    return rows[0]
+
+
+@api_errors
+@api_methods('GET')
+def certificate_verification(request: HttpRequest, certificate_id: str):
+    certificate_id = _uuid(certificate_id, 'certificate_id')
+    certificate = _public_certificate_record(certificate_id)
+    response = JsonResponse({
+        'valid': True,
+        'certificate': certificate,
+    })
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+@api_errors
+@api_methods('GET')
+def certificate_qr_code(request: HttpRequest, certificate_id: str):
+    certificate_id = _uuid(certificate_id, 'certificate_id')
+    _public_certificate_record(certificate_id)
+    verification_url = request.build_absolute_uri(
+        reverse('api-certificate-verification', args=[certificate_id]),
+    )
+    qr_code = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=4,
+    )
+    qr_code.add_data(verification_url)
+    qr_code.make(fit=True)
+    image = qr_code.make_image(image_factory=SvgPathImage)
+    output = BytesIO()
+    image.save(output)
+    response = HttpResponse(output.getvalue(), content_type='image/svg+xml')
+    response['Cache-Control'] = 'no-store'
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @api_errors
@@ -1702,6 +1835,7 @@ def xp_events(request: HttpRequest):
             'p_limit': int(raw_limit),
             'p_offset': _admin_analytics_offset(request),
         },
+        get=True,
     ).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'XP history could not be loaded.')
@@ -1714,7 +1848,7 @@ def xp_settings(request: HttpRequest):
     client, profile = _authenticated_user(request)
     _require_role(profile, 'admin')
     if request.method == 'GET':
-        response = client.rpc('get_admin_lms_xp_settings').execute()
+        response = client.rpc('get_admin_lms_xp_settings', get=True).execute()
     else:
         payload = _allowed(_json_body(request), {'settings'}, 'XP settings')
         settings = payload.get('settings')
@@ -1723,12 +1857,13 @@ def xp_settings(request: HttpRequest):
             'course_completion',
             'discussion_post',
             'lesson_comment',
+            'assignment_review',
         }
         if not isinstance(settings, dict) or set(settings) != expected_actions:
             raise ApiProblem(
                 400,
                 'settings must include lesson_completion, course_completion, '
-                'discussion_post, and lesson_comment only.',
+                'discussion_post, lesson_comment, and assignment_review only.',
             )
         for action, points in settings.items():
             if (
@@ -1750,7 +1885,7 @@ def xp_settings(request: HttpRequest):
 @api_methods('GET')
 def student_analytics(request: HttpRequest):
     client = _authenticated_client(request)
-    response = client.rpc('get_student_lms_analytics').execute()
+    response = client.rpc('get_student_lms_analytics', get=True).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Student analytics could not be loaded.')
     return JsonResponse({
@@ -1762,7 +1897,7 @@ def student_analytics(request: HttpRequest):
 @api_methods('GET')
 def student_classmates(request: HttpRequest):
     client = _authenticated_client(request)
-    response = client.rpc('get_student_classmates').execute()
+    response = client.rpc('get_student_classmates', get=True).execute()
     result = response.data
     if not isinstance(result, dict) or not isinstance(result.get('courses'), list):
         raise ApiProblem(502, 'Classmate information could not be loaded.')
@@ -1773,7 +1908,7 @@ def student_classmates(request: HttpRequest):
 @api_methods('GET')
 def tutor_analytics(request: HttpRequest):
     client = _authenticated_client(request)
-    response = client.rpc('get_tutor_lms_analytics').execute()
+    response = client.rpc('get_tutor_lms_analytics', get=True).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Tutor analytics could not be loaded.')
     return JsonResponse({'analytics': response.data})
@@ -1783,7 +1918,7 @@ def tutor_analytics(request: HttpRequest):
 @api_methods('GET')
 def admin_analytics(request: HttpRequest):
     client = _authenticated_client(request)
-    response = client.rpc('get_admin_lms_analytics').execute()
+    response = client.rpc('get_admin_lms_analytics', get=True).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Admin analytics could not be loaded.')
     return JsonResponse(response.data)
@@ -1829,6 +1964,7 @@ def admin_at_risk_learners(request: HttpRequest):
             'p_offset': _admin_analytics_offset(request),
             'p_inactive_days': inactive_days,
         },
+        get=True,
     ).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'At-risk learner analytics could not be loaded.')
@@ -1845,6 +1981,7 @@ def admin_course_health(request: HttpRequest):
             'p_limit': _admin_analytics_limit(request),
             'p_offset': _admin_analytics_offset(request),
         },
+        get=True,
     ).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Course health analytics could not be loaded.')
@@ -1861,6 +1998,7 @@ def admin_pending_work(request: HttpRequest):
             'p_limit': _admin_analytics_limit(request),
             'p_offset': _admin_analytics_offset(request),
         },
+        get=True,
     ).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Pending work analytics could not be loaded.')
@@ -1872,7 +2010,7 @@ def admin_pending_work(request: HttpRequest):
 def tutor_students(request: HttpRequest):
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
-    rows = _all_rows(client.rpc('get_tutor_student_enrollments'))
+    rows = _all_rows(client.rpc('get_tutor_student_enrollments', get=True))
     return JsonResponse({'results': rows})
 
 
@@ -1918,6 +2056,7 @@ def admin_audit_logs(request: HttpRequest):
             'p_action': action or None,
             'p_entity_type': entity_type or None,
         },
+        get=True,
     ).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, 'Audit logs could not be loaded.')
@@ -1932,6 +2071,7 @@ def _admin_user_report(request: HttpRequest, procedure: str, error_message: str)
             'p_limit': _admin_analytics_limit(request),
             'p_offset': _admin_analytics_offset(request),
         },
+        get=True,
     ).execute()
     if response is None or not isinstance(response.data, dict):
         raise ApiProblem(502, error_message)

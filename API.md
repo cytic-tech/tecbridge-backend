@@ -206,6 +206,32 @@ Lists up to 50 courses, newest first. Row-level security exposes published cours
 
 An empty catalog returns `"results": []`.
 
+### `GET /features/learning-paths/`
+
+Lists published learning paths, ordered with featured paths first and then by
+position. Each path includes its ordered, currently published courses and a
+`course_count`. Draft paths and draft courses are not returned.
+
+**Authentication:** optional. Supabase row-level security limits the response
+to published paths and courses.
+
+**Success `200`:** `{"results": [{"id": "...", "slug": "...", "title": "...",
+"description": "...", "summary": "...", "category": "...", "duration": "...",
+"level": "...", "featured": true, "skills": [], "position": 0,
+"courses": [{"id": "...", "title": "...", "slug": "...", "summary": "...",
+"level": "..."}], "course_count": 1}]}`
+
+An empty collection returns `"results": []`.
+
+### `GET /features/learning-paths/{slug}/`
+
+Returns one published path with the same course fields as the list endpoint.
+An unpublished or unknown slug returns `404`.
+
+Learning paths are authored directly in Supabase; the
+`20261218040000_learning_paths.sql` migration creates the path and ordered
+course-link tables. Only published paths are readable through the API.
+
 ### `POST /courses/`
 
 Creates a course. The authenticated profile must have the `Tutor` or `Admin` role. A tutor is assigned as the instructor automatically. Admins may optionally set `instructor_id`.
@@ -547,7 +573,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/assignments/{assignment_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
 | `/assignments/{assignment_id}/submissions/` | GET, POST | Enrolled learners upload/view their own files; staff view all submissions. |
 | `/assignment-submissions/{submission_id}/download/` | GET | Submission owner or course staff receive a short-lived signed file URL. |
-| `/assignment-submissions/{submission_id}/` | PATCH | Course staff update score and/or XP; omitted values are retained, scores cannot exceed `total_score`, and XP updates with the grade transactionally. |
+| `/assignment-submissions/{submission_id}/` | PATCH | Course staff submit a score; the admin-configured assignment-review XP reward is applied transactionally. Clients cannot choose the XP amount. |
 | `/courses/{course_id}/forum/` | GET, POST | Participants read; course staff create the course forum. |
 | `/forums/{forum_id}/discussions/` | GET, POST | Enrolled students, course staff, and Tutors learning from published courses participate. |
 | `/discussions/{discussion_id}/` | GET, PATCH, DELETE | Discussion author or course staff can edit/delete. |
@@ -569,7 +595,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/admin/users/{user_id}/role/` | PATCH | Admin-only role change for another user; self-demotion and removal of the last Admin are blocked. |
 | `/uploads/profile-image/` | POST | Authenticated users upload their own public profile image. |
 
-Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts `score` and/or `xp_value`; a field omitted from a partial update is retained, and XP ledger changes are recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
+Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts a `score`; XP is taken from the Admin-configured assignment-review policy and recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
 
 Store the resource upload response's `path` in a lesson's `content_url` or notes JSON. Do not persist the temporary `signed_url`; request a fresh URL from `/modules/{module_id}/resources/signed-url/` when the file is displayed.
 
@@ -601,29 +627,31 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `POST /quizzes/{id}/attempts/start/` (enrolled learner) | Empty body | `attempt_session`: `id`, `started_at`, `duration_minutes` |
 | `POST /quizzes/{id}/attempts/` (enrolled learner) | `attempt_session_id`; `answers`: object mapping question UUIDs to selected answer strings (may be empty when time expires) | `attempt`: `id`, `user_id`, `score`, `is_passed`, `quiz_id`, `taken_at`, `total_qns`, `created_at`, `updated_at` |
 | `GET /quizzes/{id}/attempts/` | None; students see their own, staff see course attempts | `results[]` with the attempt fields above |
-| `POST /modules/{id}/assignments/` (course staff) | `title`, `questions` (instructions); optional `total_score` integer >= 0 or `null` | `assignment`: `id`, `title`, `questions`, `module_id`, `total_score` |
+| `POST /modules/{id}/assignments/` (course staff) | `title`, `questions` (instructions); optional `total_score` integer >= 0 or `null`, `pass_mark` integer 0–100 (defaults to 50) | `assignment`: `id`, `title`, `questions`, `module_id`, `total_score`, `pass_mark` |
 | `POST /assignments/{id}/submissions/` (enrolled learner) | `file` multipart upload (100 MB maximum; PDF, Office, text, JPEG, PNG, or ZIP) | `submission`: `id`, `upload_url`, `user_id`, `module_id`, `xp_value`, `score`, `created_at`, `updated_at`, `assignment_id` |
 | `GET /assignments/{id}/submissions/` | None; learners see their own, staff see all for that assignment | `results[]` with the submission fields above |
 | `GET /assignment-submissions/{id}/download/` | Submission owner or course staff | `download_url` (signed URL) and `expires_in` |
-| `PATCH /assignment-submissions/{id}/` (course staff) | At least one of `score` (integer >= 0) or `xp_value` (integer >= 0); score cannot exceed the assignment's `total_score` | `submission` with the submission fields above |
+| `PATCH /assignment-submissions/{id}/` (course staff) | `score` (integer >= 0); score cannot exceed the assignment's `total_score`; client-supplied `xp_value` is rejected | `submission` with the submission fields above and the Admin-configured XP award |
 | `POST /courses/{id}/forum/` (course staff) | Empty body only | `forum`: `id`, `course_id`, `created_at`, `updated_at` |
 | `POST /forums/{id}/discussions/` (participant) | `title` required | `discussion`: `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by` |
 | `POST /discussions/{id}/posts/` (participant) | `body` required; optional `parent_id` UUID/null (must be a post in this discussion) | `post`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |
 | `POST /lessons/{id}/comments/` (enrolled learner) | `description` required; optional `upload_url` non-empty string/null (max 2048 chars) | `comment`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
 | `POST /certificates/` (course staff) | `course_id`, `user_id` UUIDs required | `certificate`: `id`, `course_id`, `user_id`, `issued_at` |
+| `GET /certificates/{certificate_id}/verify/` (public) | `certificate_id` UUID | `valid: true` and certificate ID, recipient name, course title, and issue time; unknown IDs return `404` |
+| `GET /certificates/{certificate_id}/qr/` (public) | `certificate_id` UUID | SVG QR code linking to the public verification endpoint; unknown IDs return `404` |
 | `GET /admin/users/` (Admin) | Optional `role` (`admin`, `tutor`/`instructor`, `student`), `search` (up to 100 safe characters), `limit` (1–100, default 50), and `offset` (0–100,000, default 0) | `total`, `limit`, `offset`, `results[]`: profile fields and `created_at` |
 | `PATCH /admin/users/{user_id}/role/` (Admin) | JSON `{"role":"Student"}`, `{"role":"Tutor"}`, or `{"role":"Admin"}` | `user`: `id`, names, email, and updated role |
 | `GET /admin/audit-logs/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), exact `action`, and `entity_type` (`users`, `course`, `categories`, `module`, `lesson`, `quizzes`, `question`, `answer_options`, `assignment`, `assignment_upload`, `enrollment`, `forums`, `discussions`, `posts`, `comments`, `certificate`, `lms_xp_settings`) | `total`, `limit`, `offset`, `results[]`: actor, action, entity, safe before/after fields, timestamp |
-| `GET /admin/certificates/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), or `certificate_id` UUID for verification | `total`, `limit`, `offset`, `results[]`: certificate ID, learner name/email, course title, issue time |
+| `GET /admin/certificates/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), or `certificate_id` UUID | `total`, `limit`, `offset`, `results[]`: certificate ID, learner name/email, course title, issue time |
 | `GET /xp/` (Student, Tutor, or Admin) | Optional `limit` (1–1,000, default 1,000) and `offset` (0–100,000, default 0) | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; exact `total_points`, `total_events`, `limit`, `offset` |
 | `GET /xp/settings/` (Admin) | None | `results[]`: `action`, `points` |
-| `PUT /xp/settings/` (Admin) | `settings` object with exactly `lesson_completion`, `course_completion`, `discussion_post`, and `lesson_comment` (integer points, 0–10,000) | Updated `results[]`: `action`, `points` |
+| `PUT /xp/settings/` (Admin) | `settings` object with exactly `lesson_completion`, `course_completion`, `discussion_post`, `lesson_comment`, and `assignment_review` (integer points, 0–10,000) | Updated `results[]`: `action`, `points` |
 
 For `PATCH`/`DELETE` resource routes, the detail route table above lists the supported methods. `PATCH` accepts only the resource's editable fields from its create contract and requires at least one field. `GET` detail responses are wrapped as the singular object name (for example `{"lesson":{...}}`). Resource list endpoints return the same fields as their corresponding detail objects unless the table above specifies a reduced field set.
 
 #### Content update fields
 
-`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `title`, `objectives`, `duration_minutes`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `title`, `questions`, `total_score`. The corresponding fields can be set independently; an empty object is rejected.
+`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `title`, `objectives`, `duration_minutes`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `title`, `questions`, `total_score`, and `pass_mark` (integer percentage, 0–100; `null` resets to the default 50). The corresponding fields can be set independently; an empty object is rejected. Assignment responses default `pass_mark` to 50%.
 
 #### Community update fields
 
@@ -675,7 +703,7 @@ The Admin certificate endpoint lists and verifies persisted certificate IDs and 
 | `GET /analytics/admin/courses/` | `total`, `limit`, `offset`, `results[]`: `course_id`, `title`, `slug`, `status`, instructor ID/name/email, `lessons_total`, enrollment counts, completion/progress rates, quiz attempts/pass rate, pending submissions, discussions/posts, rating average/count |
 | `GET /analytics/admin/pending-work/` | `total`, `limit`, `offset`, `results[]`: `submission_id`, learner ID/name/email, course/module IDs/titles, `assignment_id`, `submitted_at`, `days_waiting`, `priority`, instructor ID/name/email |
 
-Admins configure the XP policy through `GET /xp/settings/` and `PUT /xp/settings/`. Defaults are 5 for lesson completion, 20 for course completion, 2 for a forum post/reply, and 2 for a lesson comment. Setting a value to zero disables that award. Awards are issued once per completed lesson, once per learner/course, and once for each newly created post or comment. Changing settings affects future awards, not XP already earned. Quiz XP and assignment-review XP keep their existing quiz/review configuration.
+Admins configure the XP policy through `GET /xp/settings/` and `PUT /xp/settings/`. Defaults are 5 for lesson completion, 20 for course completion, 2 for a forum post/reply, 2 for a lesson comment, and 0 for assignment review. Setting a value to zero disables that award. Assignment-review XP is applied when course staff grade a submission; staff cannot override it per learner or submission. Changing settings affects future awards, not XP already earned.
 
 ## 9. Analytics
 
