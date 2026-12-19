@@ -1,4 +1,4 @@
-# Techbridge LMS API
+# Techbridge API
 Detailed reference for the Django API backed by Supabase. The visually styled version is served at `/api/docs/` by `lms_api/templates/lms_api/api_docs.html` and `lms_api/static/lms_api/api_docs.css`. The API covers course content, progress, quizzes, assignments, community features, certificates, XP, and student, tutor, and admin analytics.
 
 ## 1. Start locally
