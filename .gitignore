@@ -1,7 +1,11 @@
 .env
 .env.*
 !.env.example
+.dev.vars*
 .venv/
+node_modules/
+staticfiles/
+worker-configuration.d.ts
 __pycache__/
 *.py[cod]
 db.sqlite3

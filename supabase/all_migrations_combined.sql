@@ -1,6 +1,6 @@
--- Combined export of all SQL migrations, in filename order.
--- For a fresh database only; do not apply alongside individual migrations.
--- Keep the files in migrations/ as the canonical migration history.
+-- Fresh Supabase project setup: run this entire file once in the SQL Editor.
+-- Do not run on an existing database or alongside individual migrations.
+-- This includes the schema, RLS policies, functions, storage setup, and later changes.
 
 -- >>> BEGIN 20261125134000_initial_techbridge_lms.sql
 -- Initial schema for the Techbridge LMS design.
@@ -1400,6 +1400,13 @@ with check (
 -- <<< END 20261127044500_admin_category_write_access.sql
 
 -- >>> BEGIN 20261127050000_enable_storage_uploads.sql
+-- This migration expects both buckets to exist before applying storage policies.
+insert into storage.buckets (id, name, public)
+values
+    ('Profile_Images', 'Profile_Images', true),
+    ('Resources', 'Resources', false)
+on conflict (id) do nothing;
+
 do $$
 begin
     if not exists (select 1 from storage.buckets where id = 'Profile_Images') then

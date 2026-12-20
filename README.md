@@ -4,7 +4,7 @@ This Django API uses Supabase Auth for identity and Supabase PostgREST for data.
 
 ## Setup
 
-1. For a new Supabase project, apply the migrations in `supabase/migrations/` in filename order using the SQL Editor, or run `supabase db push` after linking the CLI. If the initial schema is already installed, apply the remaining migrations only. Do not rerun the initial schema over existing tables.
+1. For a brand-new Supabase project, run `supabase/all_migrations_combined.sql` once in the Supabase SQL Editor. It creates the required Storage buckets and applies the schema, policies, and functions. Do not run it on an existing database or alongside individual migrations. For an existing database, use only migrations verified as not yet applied.
 2. New Supabase Auth accounts receive the `Student` role by default; signups through the Tutor app receive the `Tutor` role. Admin access remains assigned through a trusted process. Supabase Auth owns passwords; this API never reads or stores `users.password_hash`. Workflow grants and policies are scoped by role, course assignment, or student enrollment.
 3. Install development dependencies with `python -m pip install -r requirements-dev.txt`. This includes the Django Debug Toolbar; it is enabled only when `DJANGO_DEBUG=true`.
 4. Run `run_api.bat`. It creates `.env` from `.env.example` if needed, checks dependencies, and starts the local server. Review `.env` for your Supabase URL and anon/publishable key. Never expose a service-role key.
@@ -54,3 +54,32 @@ After deployment, verify `/`, `/api/health/`, and `/api/docs/`, then test authen
 ### Upload size note
 
 Vercel Functions limit request bodies to 4.5 MB by default. This is smaller than the API's 5 MB image and 100 MB resource limits, so uploads routed through Django can be rejected by Vercel before the API receives them. For large resources, upload directly from the authenticated frontend to Supabase Storage using narrowly scoped Storage policies or signed upload URLs. Do not raise a server limit to claim support for requests Vercel rejects upstream.
+
+## Deploy to Cloudflare Containers
+
+The Cloudflare deployment runs this Django API in a Linux container behind a Cloudflare Worker. Cloudflare Containers require a Workers Paid plan. The initial Worker routes to one `basic` container instance; size and scaling should be reviewed against real traffic.
+
+Install Node.js, npm, and Docker Desktop, start Docker, and set the public hostnames and frontend origins in `wrangler.jsonc` before deploying:
+
+- Keep `container` in `DJANGO_ALLOWED_HOSTS` for the internal readiness check. `.workers.dev` is already allowed; add any custom API hostname.
+- Set `CORS_ALLOWED_ORIGINS` and `CSRF_TRUSTED_ORIGINS` to the actual Student, Tutor, and Admin frontend origins.
+
+From the repository root, install Wrangler and deploy the Worker and container image:
+
+```sh
+npm install
+npx wrangler login
+npm run deploy
+```
+
+After the first deploy, add the runtime secrets through Wrangler prompts; do not put their values in `wrangler.jsonc`, a committed file, or chat:
+
+```sh
+npx wrangler secret put DJANGO_SECRET_KEY
+npx wrangler secret put SUPABASE_URL
+npx wrangler secret put SUPABASE_ANON_KEY
+```
+
+The Worker passes those secrets to the container at startup. The container needs outbound Internet access to reach Supabase. For local `wrangler dev`, use an ignored `.dev.vars` file for those same secrets. The Docker build excludes `.env`, `.dev.vars`, and the local SQLite database. Django static files are collected into the image and served by WhiteNoise. The Django SQLite database is ephemeral container-local storage; it is not used for LMS records, which remain in Supabase.
+
+After the first deployment, allow time for Cloudflare to provision the container, then verify `/api/health/`, `/api/ready/`, `/api/docs/`, and `/static/lms_api/api_docs.css`. Configure the Worker custom domain in Cloudflare after verifying its `workers.dev` URL.
