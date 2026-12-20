@@ -43,6 +43,9 @@ for vercel_host in (
 ):
     if vercel_host:
         ALLOWED_HOSTS.append(vercel_host.removeprefix('https://').removeprefix('http://').strip('/'))
+render_hostname = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
+if render_hostname:
+    ALLOWED_HOSTS.append(render_hostname.strip())
 ALLOWED_HOSTS = list(dict.fromkeys(host.strip() for host in ALLOWED_HOSTS if host.strip()))
 
 LOCAL_FRONTEND_ORIGINS = (
