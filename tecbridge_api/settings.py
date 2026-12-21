@@ -37,6 +37,7 @@ if not SECRET_KEY:
     raise ImproperlyConfigured('DJANGO_SECRET_KEY must be set.')
 
 ALLOWED_HOSTS = os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1,testserver').split(',')
+ALLOWED_HOSTS.append('backend.techbridge.namielusgroup.com')
 for vercel_host in (
     os.environ.get('VERCEL_URL'),
     os.environ.get('VERCEL_PROJECT_PRODUCTION_URL'),

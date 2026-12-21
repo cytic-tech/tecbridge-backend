@@ -17,6 +17,23 @@ With `DJANGO_DEBUG=true`, Django Debug Toolbar is enabled for local HTML respons
 
 Student and tutor analytics now aggregate in PostgreSQL through scoped RPCs, and the student Stats & Activities page reads assignment totals from the student analytics response instead of issuing one request per assignment. Apply `20261213000000_analytics_aggregation.sql` before deploying these backend/UI changes.
 
+## Deploy to Vercel
+
+Vercel detects this Django project from `manage.py` and uses the existing `WSGI_APPLICATION` entrypoint. The `.python-version` file selects Python 3.12, and Vercel collects Django static files during the build. Import this repository as a Vercel project with the repository root as its Root Directory.
+
+Configure these Vercel environment variables for Production and Preview:
+
+| Variable | Value |
+| --- | --- |
+| `DJANGO_SECRET_KEY` | A new, long, random secret generated for this deployment. |
+| `DJANGO_DEBUG` | `false` |
+| `SUPABASE_URL` | The URL of the Supabase project used by the frontends. |
+| `SUPABASE_ANON_KEY` | The Supabase anon/publishable key; never use the service-role key. |
+| `CORS_ALLOWED_ORIGINS` | Exact deployed frontend origins, comma-separated, including `https://` and excluding trailing slashes. |
+| `CSRF_TRUSTED_ORIGINS` | Exact trusted frontend origins for cookie-based Django pages, comma-separated. |
+
+Add `backend.techbridge.namielusgroup.com` to the Vercel project's Domains and point its DNS records to Vercel. Django already allows this hostname; Vercel deployment hostnames are allowed from its environment variables. Once deployed, verify `/`, `/api/health/`, and `/api/docs/`, then test authenticated API calls from each frontend origin. Supabase owns LMS data and uploaded files; do not rely on Vercel's local filesystem or SQLite for persistent data.
+
 ## Deploy to Render
 
 This repository includes [`render.yaml`](render.yaml), which creates a Python Web Service for the Django WSGI app. Render runs `pip install -r requirements.txt`, collects static files, and starts Gunicorn. LMS data remains in Supabase; Django SQLite is only framework-local storage and is not persistent on Render.
