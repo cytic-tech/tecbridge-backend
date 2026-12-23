@@ -58,6 +58,7 @@ DEPLOYED_FRONTEND_ORIGINS = (
     'https://techbridge-student.vercel.app',
     'https://techbridge-tutor-sandy.vercel.app',
     'https://techbridge-admin.vercel.app',
+    'https://techbridge.namielusgroup.com',
 )
 DEFAULT_FRONTEND_ORIGINS = DEPLOYED_FRONTEND_ORIGINS + (
     LOCAL_FRONTEND_ORIGINS if DEBUG else ()
@@ -114,8 +115,8 @@ MIDDLEWARE = [
 
 if DEBUG:
     INSTALLED_APPS.append('debug_toolbar')
-    MIDDLEWARE.insert(3, 'debug_toolbar.middleware.DebugToolbarMiddleware')
-    MIDDLEWARE.insert(4, 'lms_api.performance.ApiPerformanceMiddleware')
+    MIDDLEWARE.insert(4, 'debug_toolbar.middleware.DebugToolbarMiddleware')
+    MIDDLEWARE.insert(5, 'lms_api.performance.ApiPerformanceMiddleware')
     INTERNAL_IPS = ['127.0.0.1']
     LOGGING = {
         'version': 1,

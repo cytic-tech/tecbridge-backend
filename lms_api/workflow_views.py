@@ -2044,6 +2044,7 @@ def admin_audit_logs(request: HttpRequest):
         'comments',
         'certificate',
         'lms_xp_settings',
+        'lms_payment_settings',
     }
     if entity_type is not None and entity_type not in allowed_entity_types:
         raise ApiProblem(400, 'entity_type is not supported.')

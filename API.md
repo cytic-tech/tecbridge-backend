@@ -47,9 +47,10 @@ Account creation, sign-in, and confirmation emails are handled by Supabase Auth,
 
 For reliable confirmation:
 
-- In Supabase Auth URL settings, set the site URL to the frontend origin and allow the exact confirmation callback URL used by the app.
-- For production delivery, configure a verified sender and SMTP provider, and check the signup confirmation email template and spam folder.
-- In the frontend, show a clear “check your email” state after signup, and offer Supabase Auth’s signup-confirmation resend flow if needed. Display resend errors instead of claiming an email was sent when the request failed.
+- In Supabase Auth URL settings, allow each production callback URL: `https://<student-portal>/verify-email` and `https://<tutor-portal>/verify-email`. Also allow their local development equivalents.
+- The Student and Tutor portals show a custom check-your-email state, support resending the confirmation email, and return users to a branded verification page.
+- In Supabase Auth > Email Templates > Confirm signup, customize the email HTML as desired and keep the `{{ .ConfirmationURL }}` link so Supabase can verify the token and redirect to the portal callback.
+- For production delivery, configure a verified sender and SMTP provider, and test the confirmation email delivery and spam handling.
 - Keep email confirmation enabled in production. New signups receive the `Student` role by default; Tutor signups request `role: "Tutor"`. `Admin` access remains assigned through a trusted administrative process.
 
 #### Frontend Auth flow (Supabase JS)
@@ -57,7 +58,7 @@ For reliable confirmation:
 The Supabase URL and anon/publishable key belong in the frontend's public configuration; never put the service-role key in the browser. The following uses the official Supabase JS client:
 
 ```ts
-const redirectTo = `${window.location.origin}/auth/callback`;
+const redirectTo = `${window.location.origin}/verify-email`;
 
 const { data, error } = await supabase.auth.signUp({
   email,
@@ -73,7 +74,9 @@ if (!data.session) {
 }
 ```
 
-After the user follows the confirmation link and returns to the allowed callback URL, sign in with:
+The custom portal callback verifies the returned access token, establishes a session, and shows a branded success or expired-link page. With the Supabase JS client, allow the same `/verify-email` URL and let the client process the returned session before navigating into the portal.
+
+For applications that prefer an explicit sign-in after confirmation, use:
 
 ```ts
 const { data, error } = await supabase.auth.signInWithPassword({
@@ -128,14 +131,14 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 - `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is an Admin-only directory with role filtering, bounded search, and pagination. Admins can change another user's role with `PATCH /admin/users/{user_id}/role/`; database checks prevent self-demotion and demotion of the last Admin. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`.
 - There is no Django signup, login, logout, confirmation, or password-reset endpoint. Use Supabase Auth directly.
 - `POST /uploads/profile-image/` stores the caller's image in `Profile_Images` and updates their own avatar. Course staff upload lesson/note files to `Resources`; private resource URLs are issued to enrolled students, course staff, and Tutors learning from published courses.
-- Browser requests from other origins are restricted to `CORS_ALLOWED_ORIGINS`, a comma-separated list of exact frontend origins including the scheme and no trailing slash. Configure the deployed Student, Tutor, and Admin origins in the hosting environment. Django Admin cookie requests may also require `CSRF_TRUSTED_ORIGINS`. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
+- Browser requests from other origins are restricted to `CORS_ALLOWED_ORIGINS`, a comma-separated list of exact frontend origins including the scheme and no trailing slash. Configure the deployed Landing, Student, Tutor, and Admin origins in the hosting environment. Django Admin cookie requests may also require `CSRF_TRUSTED_ORIGINS`. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
 
 | Caller | Available access |
 | --- | --- |
 | Anonymous | Health check; published course and learning-content browsing; course forums and discussions |
-| Student | Own profile, enrollment, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses |
-| Tutor | Browse published courses and participate in their forums; enroll as a learner and track progress/quiz attempts only in another Tutor's published course; manage their own course content, assessments, submissions, forums, and certificates; view analytics for their courses |
-| Admin | Read the bounded user directory; create and manage courses; enroll as a learner in any published course and track learner progress; manage course content, assessments, submissions, forums, and certificates; view platform statistics and analytics |
+| Student | Own profile, enrollment, progress, quiz attempts, certificates, XP, payment history, and analytics; participates in enrolled courses |
+| Tutor | Browse published courses and participate in their forums; enroll as a learner and track progress/quiz attempts only in another Tutor's published course; configure their MakyPay payout destination; manage their own course content, assessments, submissions, forums, and certificates; view analytics for their courses |
+| Admin | Read the bounded user directory; create and manage courses; configure the platform course-sale commission; enroll as a learner in any published course and track learner progress; manage course content, assessments, submissions, forums, and certificates; view platform statistics and analytics |
 
 Users can self-register for the Tutor role by submitting `role: "Tutor"` in Supabase Auth signup metadata; the Tutor app does this by default. User metadata cannot grant Admin access. Only an authenticated Admin can change an existing user's role, and role changes are recorded in the Admin audit log. All workflow requests use the caller's access token, and Supabase RLS remains active. Quiz answer keys are never selectable by client roles; quiz grading and completion XP run through restricted database functions.
 
@@ -416,11 +419,13 @@ snapshot is populated when the course plan is available.
 
 ### `POST /enrollments/`
 
-Enrolls the authenticated Student, Tutor, or Admin in a published course.
+Enrolls the authenticated Student, Tutor, or Admin in a published free course.
 Tutors may enroll only in courses owned by another Tutor; Admins may enroll in
 any published course. The user ID is taken from the verified profile, not from
 the request body. An active or completed enrollment is rejected; an unfinished
-expired attempt can be restarted as a new attempt.
+expired attempt can be restarted as a new attempt. Paid courses must be purchased
+through MakyPay first; both the API and database reject direct enrollment in a
+paid course.
 
 **Authentication:** student, tutor, or admin.
 
@@ -435,6 +440,70 @@ expired attempt can be restarted as a new attempt.
 No other request fields are accepted.
 
 **Success `201`:** `{"enrollment": { ...enrollment record... }}`.
+
+### `POST /payments/makypay/`
+
+Creates a MakyPay collection for a published paid course and splits the course
+price between TechBridge and the tutor using the commission rate captured when
+the order is created. The MakyPay collection fee is charged on top to the
+customer. A successful card request returns a MakyPay `redirect_url`; mobile
+money returns a payment reference for status checks. Only server-verified
+completed transactions create enrollment.
+
+**Authentication:** Student, Tutor, or Admin who may learn from the course.
+
+**Request (mobile money):**
+
+```json
+{
+  "course_id": "5b44c52f-8ca0-41bd-a13a-1198041d5099",
+  "method": "mobile_money",
+  "phone_number": "+256772123456"
+}
+```
+
+**Request (card):** `course_id`, `"method": "card"`, and the payer `email`.
+Card payments are limited by MakyPay to UGX 100,000 per payment unless the
+provider has approved a higher limit. The current API enforces the documented
+default limit. MakyPay currently accepts course prices in UGX 500–10,000,000.
+
+**Success `201`:** `{"payment": {"reference": "...", "status": "processing",
+"amount": 10000, "currency": "UGX", "method": "mobile_money"},
+"redirect_url": null}`. The amount is the course price before the gateway fee.
+
+### `GET /payments/history/`
+
+Returns up to 100 of the caller's own course payment records, newest first.
+Only the verified MakyPay callback can set a payment to completed.
+
+**Authentication:** Student, Tutor, or Admin.
+
+### `GET /payments/{reference}/status/`
+
+Returns the caller's payment status. While a payment is pending, the API asks
+MakyPay for its latest transaction state and requests server-side verification
+before reporting the order as completed.
+
+**Authentication:** Student, Tutor, or Admin who created the payment.
+
+### `GET, PUT /admin/payments/settings/`
+
+Admin-only commission settings. `GET` returns the current `commission_percent`;
+`PUT` accepts `{"commission_percent": 20}` with an integer from 0 to 100. The
+database default is 20%. Changes apply to new orders and are written to the
+Admin audit log; existing orders retain their saved commission split.
+
+### `GET, PUT /tutor/payment-destination/`
+
+Tutor-only payout setup. `GET` returns whether a destination is configured, its
+settlement method, and only the last four digits. `PUT` accepts one of:
+
+- `{"settlement_method":"merchant","merchant_account_no":"100123456789"}`
+- `{"settlement_method":"mobile_money","phone_number":"+256772123456"}`
+- `{"settlement_method":"bank","bank_code":"...","account_number":"...","account_name":"..."}`
+
+Mobile-money and bank details are sent to MakyPay to create a sub-account; the
+LMS stores only its MakyPay destination ID and a masked suffix.
 
 ### `PATCH /enrollments/{enrollment_id}/tasks/{task_id}/`
 
@@ -461,6 +530,7 @@ API errors use `{"error": "message"}`. Django's `Allow` response header identifi
 | `404` | Course does not exist, is unpublished for this caller, or is inaccessible |
 | `405` | HTTP method is not supported on the route |
 | `409` | Duplicate enrollment or another unique-value conflict |
+| `402` | A paid course requires a completed MakyPay purchase before enrollment |
 | `413` | Uploaded file exceeds the configured size limit |
 | `415` | Uploaded file type is not supported |
 | `502` | Supabase/PostgREST request failed |
@@ -641,7 +711,7 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `GET /certificates/{certificate_id}/qr/` (public) | `certificate_id` UUID | SVG QR code linking to the public verification endpoint; unknown IDs return `404` |
 | `GET /admin/users/` (Admin) | Optional `role` (`admin`, `tutor`/`instructor`, `student`), `search` (up to 100 safe characters), `limit` (1–100, default 50), and `offset` (0–100,000, default 0) | `total`, `limit`, `offset`, `results[]`: profile fields and `created_at` |
 | `PATCH /admin/users/{user_id}/role/` (Admin) | JSON `{"role":"Student"}`, `{"role":"Tutor"}`, or `{"role":"Admin"}` | `user`: `id`, names, email, and updated role |
-| `GET /admin/audit-logs/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), exact `action`, and `entity_type` (`users`, `course`, `categories`, `module`, `lesson`, `quizzes`, `question`, `answer_options`, `assignment`, `assignment_upload`, `enrollment`, `forums`, `discussions`, `posts`, `comments`, `certificate`, `lms_xp_settings`) | `total`, `limit`, `offset`, `results[]`: actor, action, entity, safe before/after fields, timestamp |
+| `GET /admin/audit-logs/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), exact `action`, and `entity_type` (`users`, `course`, `categories`, `module`, `lesson`, `quizzes`, `question`, `answer_options`, `assignment`, `assignment_upload`, `enrollment`, `forums`, `discussions`, `posts`, `comments`, `certificate`, `lms_xp_settings`, `lms_payment_settings`) | `total`, `limit`, `offset`, `results[]`: actor, action, entity, safe before/after fields, timestamp |
 | `GET /admin/certificates/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), or `certificate_id` UUID | `total`, `limit`, `offset`, `results[]`: certificate ID, learner name/email, course title, issue time |
 | `GET /xp/` (Student, Tutor, or Admin) | Optional `limit` (1–1,000, default 1,000) and `offset` (0–100,000, default 0) | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; exact `total_points`, `total_events`, `limit`, `offset` |
 | `GET /xp/settings/` (Admin) | None | `results[]`: `action`, `points` |

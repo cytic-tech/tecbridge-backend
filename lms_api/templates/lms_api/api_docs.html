@@ -44,6 +44,7 @@
           <a href="#courses">Courses</a>
           <a href="#profile">Profile & uploads</a>
           <a href="#enrollments">Enrollments</a>
+          <a href="#payments">Payments</a>
           <a href="#learning-workflows">Learning workflows</a>
           <a href="#tutor-students"><span class="method-dot"></span> Tutor students</a>
           <a href="#analytics">Analytics</a>
@@ -103,19 +104,19 @@
             <thead><tr><th>Role</th><th>Allowed actions</th></tr></thead>
             <tbody>
               <tr><td><span class="role role-public">Anonymous</span></td><td>Health check, published courses and learning-content browsing.</td></tr>
-              <tr><td><span class="role role-student">Student</span></td><td>Own profile, enrollments, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses.</td></tr>
-              <tr><td><span class="role role-tutor">Tutor</span></td><td>Manage assigned course content, assessments, submissions, forums, certificates, and course analytics.</td></tr>
-              <tr><td><span class="role role-admin">Admin</span></td><td>Manage user roles, courses and categories, content, assessments, submissions, forums, certificates, platform statistics, analytics, and audit history.</td></tr>
+              <tr><td><span class="role role-student">Student</span></td><td>Own profile, enrollments, payments, progress, quiz attempts, certificates, XP, and analytics; participates in enrolled courses.</td></tr>
+              <tr><td><span class="role role-tutor">Tutor</span></td><td>Manage assigned course content, assessments, submissions, forums, certificates, payouts, and course analytics.</td></tr>
+              <tr><td><span class="role role-admin">Admin</span></td><td>Manage user roles, courses and categories, course-sale commission, content, assessments, submissions, forums, certificates, platform statistics, analytics, and audit history.</td></tr>
             </tbody>
           </table>
         </div>
         <p class="note"><strong>Account safety:</strong> New Auth users receive the <code>Student</code> role through the database trigger. Assigning Tutor/Admin roles requires a trusted administrator. Passwords are managed only by Supabase Auth; never use the service-role key in the API client.</p>
-        <p class="note"><strong>Email confirmation:</strong> Students must create an account through Supabase Auth; a profile row alone cannot log in. With confirmation enabled, they must follow the signup email link before signing in. Set the Supabase site URL and allowed callback URLs to the frontend, configure a verified sender/SMTP provider for production, and have the frontend show a check-your-email state with a retry option that reports errors.</p>
+        <p class="note"><strong>Email confirmation:</strong> Student and Tutor sign-up use Supabase Auth. Allow each portal's <code>/verify-email</code> callback in Supabase Auth URL settings; the portals show custom check-your-email and verified/expired-link screens, and support resending confirmation. Configure a verified sender/SMTP provider and customize the Confirm signup email template while retaining <code>{{ .ConfirmationURL }}</code>.</p>
         <h3>Student sign-up and sign-in</h3>
-        <p>Use the Supabase client SDK for identity flows. The redirect URL must be allowlisted in Supabase Auth. With email confirmation enabled, sign-up can return without a session; show a check-your-email message instead of navigating to authenticated pages.</p>
+        <p>Use the Supabase client SDK for identity flows. The <code>/verify-email</code> redirect URL must be allowlisted in Supabase Auth. With email confirmation enabled, sign-up can return without a session; show a check-your-email message instead of navigating to authenticated pages. The TechBridge portal callback confirms the returned session and displays its custom verification state.</p>
         <div class="code-block">
           <div class="code-title">SUPABASE JS · SIGN-UP</div>
-          <pre><code>const redirectTo = `${window.location.origin}/auth/callback`;
+          <pre><code>const redirectTo = `${window.location.origin}/verify-email`;
 const { data, error } = await supabase.auth.signUp({
   email,
   password,
@@ -379,7 +380,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         </article>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
-          <p>Enrolls the caller in a published course. The user ID is derived from the verified profile; clients cannot enroll another user. Active and completed enrollments cannot be repeated. An unfinished expired attempt can be restarted with a new attempt number and fresh course progress.</p>
+          <p>Enrolls the caller in a published free course. The user ID is derived from the verified profile; clients cannot enroll another user. Paid courses require a completed MakyPay purchase; the database also rejects direct enrollment into a paid course. Active and completed enrollments cannot be repeated. An unfinished expired attempt can be restarted with a new attempt number and fresh course progress.</p>
           <div class="code-block">
             <div class="code-title">REQUEST · APPLICATION/JSON</div>
             <pre><code>{
@@ -396,6 +397,42 @@ if (signedOut.error) throw signedOut.error;</code></pre>
             <pre><code>{"completed": true}</code></pre>
           </div>
           <p class="response-line"><strong>200 OK</strong> returns <code>{"task_progress": { ... }}</code>.</p>
+        </article>
+      </section>
+
+      <section class="section" id="payments">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">COURSE SALES</div>
+            <h2>Payments</h2>
+          </div>
+          <span class="section-number">05A</span>
+        </div>
+        <p>Paid course checkout uses MakyPay Mobile Money or card in UGX. The Admin commission defaults to 20% and is calculated from the course price before gateway fees. MakyPay adds its collection fee to the customer charge and applies an automatic split. Enrollment is created only after the Edge Function verifies the transaction directly with MakyPay; sandbox payments do not grant course access.</p>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/payments/makypay/</code><span class="auth-badge auth-required">Student, Tutor, Admin</span></div>
+          <p>Creates a server-side MakyPay order for a published paid course. Send <code>course_id</code>, <code>method</code> (<code>mobile_money</code> or <code>card</code>), and either <code>phone_number</code> or <code>email</code>. Returns a payment reference; card checkout also returns a secure <code>redirect_url</code>. MakyPay supports UGX 500–10,000,000; card payments use the documented UGX 100,000 default limit.</p>
+          <div class="code-block">
+            <div class="code-title">MOBILE MONEY REQUEST</div>
+            <pre><code>{
+  "course_id": "5b44c52f-8ca0-41bd-a13a-1198041d5099",
+  "method": "mobile_money",
+  "phone_number": "+256772123456"
+}</code></pre>
+          </div>
+          <p class="response-line"><strong>201 Created</strong> returns <code>{"payment": {reference, status, amount, currency, method}, "redirect_url": null}</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/payments/history/</code> and <code>/api/payments/{reference}/status/</code><span class="auth-badge auth-required">Payment owner</span></div>
+          <p>Payment history returns up to 100 of the caller's orders. Status checks ask MakyPay for the latest transaction and invoke server-side verification before returning a completed state.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><span class="method method-post">PUT</span><code>/api/admin/payments/settings/</code><span class="auth-badge auth-required">Admin</span></div>
+          <p>Reads or updates <code>commission_percent</code> (integer 0–100). The default is 20%; updates apply to future orders and are added to the Admin audit log.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-get">GET</span><span class="method method-post">PUT</span><code>/api/tutor/payment-destination/</code><span class="auth-badge auth-required">Tutor</span></div>
+          <p>Reads the saved settlement method and masked suffix, or configures a MakyPay merchant account, Uganda Mobile Money destination, or bank account. Mobile/bank details are sent to MakyPay to create a sub-account; the LMS stores only the MakyPay destination ID and masked suffix.</p>
         </article>
       </section>
 
@@ -442,6 +479,8 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/analytics/admin/at-risk-learners/</code></td><td>GET</td><td>Expired/expiring enrollments, learner inactivity, low progress, and learner/instructor follow-up details.</td></tr>
               <tr><td><code>/api/analytics/admin/courses/</code></td><td>GET</td><td>Course completion, learner progress, quiz performance, pending submissions, forum engagement, and ratings.</td></tr>
               <tr><td><code>/api/analytics/admin/pending-work/</code></td><td>GET</td><td>Oldest ungraded submissions with priority and identifiers for the existing grading action.</td></tr>
+              <tr><td><code>/api/payments/makypay/</code><br><code>/api/payments/history/</code><br><code>/api/payments/{reference}/status/</code></td><td>POST<br>GET<br>GET</td><td>Start MakyPay checkout, view own payment history, and verify pending payment status.</td></tr>
+              <tr><td><code>/api/admin/payments/settings/</code><br><code>/api/tutor/payment-destination/</code></td><td>GET, PUT<br>GET, PUT</td><td>Admin configures platform commission; Tutors configure their MakyPay payout destination.</td></tr>
               <tr><td><code>/api/tutor/students/</code></td><td>GET</td><td>Tutors list students enrolled in their courses; Admins can view all enrollments.</td></tr>
             </tbody>
           </table>

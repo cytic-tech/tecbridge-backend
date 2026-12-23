@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views, workflow_views
+from . import payment_views, views, workflow_views
 
 urlpatterns = [
     path('', views.api_root, name='api-index'),
@@ -11,12 +11,17 @@ urlpatterns = [
     path('admin/users/', views.admin_users, name='api-admin-users'),
     path('admin/users/<str:user_id>/role/', views.admin_user_role, name='api-admin-user-role'),
     path('admin/audit-logs/', workflow_views.admin_audit_logs, name='api-admin-audit-logs'),
+    path('admin/payments/settings/', payment_views.admin_payment_settings, name='api-admin-payment-settings'),
     path('courses/', views.courses, name='api-courses'),
     path('courses/<str:course_id>/', views.course_detail, name='api-course-detail'),
     path('courses/<str:course_id>/rating/', views.course_rating, name='api-course-rating'),
     path('courses/<str:course_id>/instructor/', views.course_instructor, name='api-course-instructor'),
     path('courses/<str:course_id>/thumbnail/', workflow_views.course_thumbnail, name='api-course-thumbnail'),
     path('enrollments/', views.enrollments, name='api-enrollments'),
+    path('payments/makypay/', payment_views.makypay_payment, name='api-makypay-payment'),
+    path('payments/history/', payment_views.payment_history, name='api-payment-history'),
+    path('payments/<str:reference>/status/', payment_views.payment_status, name='api-payment-status'),
+    path('tutor/payment-destination/', payment_views.tutor_payment_destination, name='api-tutor-payment-destination'),
     path(
         'enrollments/<str:enrollment_id>/tasks/<str:task_id>/',
         workflow_views.enrollment_weekly_task_progress,

@@ -133,6 +133,11 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/admin/users/'},
             {'method': 'PATCH', 'path': '/api/admin/users/{user_id}/role/'},
             {'method': 'GET', 'path': '/api/admin/audit-logs/'},
+            {'method': 'GET, PUT', 'path': '/api/admin/payments/settings/'},
+            {'method': 'GET', 'path': '/api/payments/history/'},
+            {'method': 'POST', 'path': '/api/payments/makypay/'},
+            {'method': 'GET', 'path': '/api/payments/{reference}/status/'},
+            {'method': 'GET, PUT', 'path': '/api/tutor/payment-destination/'},
             {'method': 'GET, POST', 'path': '/api/categories/'},
             {'method': 'PATCH, DELETE', 'path': '/api/categories/{category_id}/'},
             {'method': 'GET', 'path': '/api/features/learning-paths/'},
@@ -979,6 +984,17 @@ def enrollments(request):
     if set(payload) != {'course_id'}:
         raise ApiProblem(400, 'Provide only course_id.')
     course_id = _uuid(payload['course_id'], 'course_id')
+    course_response = (
+        client.table('course')
+        .select('price')
+        .eq('id', course_id)
+        .maybe_single()
+        .execute()
+    )
+    course_data = course_response.data if course_response else None
+    course_price = course_data.get('price') if isinstance(course_data, dict) else None
+    if isinstance(course_price, int) and not isinstance(course_price, bool) and course_price > 0:
+        raise ApiProblem(402, 'Payment is required before enrolling in this course.')
     response = client.rpc(
         'create_lms_enrollment',
         {'p_course_id': course_id},
