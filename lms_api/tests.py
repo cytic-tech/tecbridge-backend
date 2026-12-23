@@ -2961,6 +2961,61 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.status_code, 403)
         client.rpc.assert_not_called()
 
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_lesson')
+    @patch('lms_api.workflow_views._client')
+    def test_quiz_creation_allows_blank_objectives(
+        self,
+        get_client,
+        course_for_lesson,
+        authenticated_user,
+        require_course_staff,
+        insert,
+    ):
+        lesson_id, course_id, quiz_id = str(uuid4()), str(uuid4()), str(uuid4())
+        profile = {'id': str(uuid4()), 'role': 'Tutor'}
+        client = MagicMock()
+        quiz = {
+            'id': quiz_id,
+            'title': 'Knowledge check',
+            'objectives': '',
+            'lesson_id': lesson_id,
+            'xp_value': 0,
+            'duration_minutes': 10,
+        }
+        get_client.return_value = client
+        course_for_lesson.return_value = (course_id, None)
+        authenticated_user.return_value = (client, profile)
+        insert.return_value = quiz
+
+        response = self.client.post(
+            f'/api/lessons/{lesson_id}/quizzes/',
+            data={
+                'title': 'Knowledge check',
+                'objectives': '',
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), {'quiz': quiz})
+        require_course_staff.assert_called_once_with(client, profile, course_id)
+        insert.assert_called_once_with(
+            client,
+            'quizzes',
+            {
+                'title': 'Knowledge check',
+                'objectives': '',
+                'lesson_id': lesson_id,
+                'xp_value': 0,
+                'duration_minutes': 10,
+            },
+            'id,title,objectives,lesson_id,xp_value,duration_minutes,created_at,updated_at',
+        )
+
     @patch('lms_api.workflow_views._require_enrollment')
     @patch('lms_api.workflow_views._course_for_quiz')
     @patch('lms_api.workflow_views._authenticated_user')

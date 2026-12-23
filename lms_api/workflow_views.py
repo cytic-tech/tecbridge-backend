@@ -870,7 +870,7 @@ def lesson_quizzes(request: HttpRequest, lesson_id: str):
         {'title', 'objectives', 'xp_value', 'duration_minutes'},
         'quiz',
     )
-    _text(payload, 'objectives', required=True)
+    _text(payload, 'objectives', allow_empty=True)
     if 'title' in payload:
         _text(payload, 'title', required=True)
     _integer(payload, 'xp_value')
@@ -881,8 +881,12 @@ def lesson_quizzes(request: HttpRequest, lesson_id: str):
         client,
         'quizzes',
         {
-            'title': payload.get('title', payload['objectives']).strip(),
-            'objectives': payload['objectives'].strip(),
+            'title': (
+                payload.get('title')
+                or payload.get('objectives', '').strip()
+                or 'Course quiz'
+            ).strip(),
+            'objectives': payload.get('objectives', '').strip(),
             'lesson_id': lesson_id,
             'xp_value': payload.get('xp_value', 0),
             'duration_minutes': payload.get('duration_minutes', 10),
@@ -914,7 +918,7 @@ def quiz_detail(request: HttpRequest, quiz_id: str):
     if not payload:
         raise ApiProblem(400, 'Provide at least one quiz field to update.')
     _text(payload, 'title')
-    _text(payload, 'objectives')
+    _text(payload, 'objectives', allow_empty=True)
     _integer(payload, 'xp_value')
     _integer(payload, 'duration_minutes', minimum=1)
     if payload.get('duration_minutes', 1) > 240:
