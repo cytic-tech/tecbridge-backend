@@ -23,7 +23,12 @@ from .views import (
     _validate_weekly_plan_curriculum_references,
     _sanitize_weekly_plan_references,
 )
-from .workflow_views import _require_course_learner
+from .workflow_views import (
+    _certificate_branding_payload,
+    _image_signature_matches,
+    _require_course_learner,
+    _validate_category_parent,
+)
 
 
 class FakePostgrestQuery:
@@ -74,6 +79,44 @@ class FakePostgrestQuery:
 
 
 class LmsApiTests(TestCase):
+    @patch('lms_api.workflow_views._get_one')
+    def test_category_parent_must_be_a_top_level_category(self, get_one):
+        client = MagicMock()
+        parent_id = str(uuid4())
+        get_one.return_value = {'id': parent_id, 'parent_id': None}
+
+        self.assertEqual(_validate_category_parent(client, parent_id), parent_id)
+        with self.assertRaisesMessage(ApiProblem, 'A category cannot be its own parent.'):
+            _validate_category_parent(client, parent_id, parent_id)
+
+        get_one.return_value = {'id': parent_id, 'parent_id': str(uuid4())}
+        with self.assertRaisesMessage(
+            ApiProblem, 'parent_id must reference a top-level category.'
+        ):
+            _validate_category_parent(client, parent_id)
+
+    @patch('lms_api.workflow_views._client')
+    def test_category_list_includes_parent_ids_without_a_100_row_cap(self, get_client):
+        rows = [
+            {'id': str(uuid4()), 'name': f'Category {index}', 'parent_id': None}
+            for index in range(101)
+        ]
+        client = MagicMock()
+        query = MagicMock()
+        client.table.return_value.select.return_value.order.return_value = query
+        query.range.return_value.execute.return_value.data = rows
+        get_client.return_value = client
+
+        response = self.client.get('/api/categories/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()['results']), 101)
+        self.assertIsNone(response.json()['results'][0]['parent_id'])
+        client.table.return_value.select.assert_called_once_with(
+            'id,name,slug,description,parent_id,created_at,updated_at'
+        )
+        query.range.assert_called_once_with(0, 999)
+
     @patch('lms_api.workflow_views._authenticated_client')
     def test_student_classmates_returns_course_members(self, authenticated_client):
         client = MagicMock()
@@ -303,13 +346,7 @@ class LmsApiTests(TestCase):
         self.assertEqual(error.exception.message, 'certificate must be a boolean.')
 
     def test_course_certificate_template_accepts_only_supported_designs(self):
-        supported_templates = {
-            'dark-gold-achievement',
-            'classic-completion',
-            'blue-achievement',
-            'navy-excellence',
-            'green-achievement',
-        }
+        supported_templates = {'techbridge-achievement'}
         for template in supported_templates:
             with self.subTest(template=template):
                 self.assertEqual(
@@ -320,7 +357,7 @@ class LmsApiTests(TestCase):
                     {'certificate_template': template},
                 )
 
-        for template in (None, '', 'unknown-design', True, [], {}):
+        for template in (None, '', 'classic-completion', 'unknown-design', True, [], {}):
             with self.subTest(template=template):
                 with self.assertRaises(ApiProblem) as error:
                     _validate_course_fields(
@@ -328,6 +365,27 @@ class LmsApiTests(TestCase):
                         TUTOR_COURSE_FIELDS,
                     )
                 self.assertEqual(error.exception.status, 400)
+
+    def test_certificate_branding_fields_are_bounded_and_trimmed(self):
+        self.assertEqual(
+            _certificate_branding_payload({
+                'company_slogan': '  Learn with purpose  ',
+                'signatory_name': '  A. Person ',
+            }),
+            {'company_slogan': 'Learn with purpose', 'signatory_name': 'A. Person'},
+        )
+        with self.assertRaisesMessage(ApiProblem, 'At least one certificate branding field'):
+            _certificate_branding_payload({})
+        with self.assertRaisesMessage(ApiProblem, 'company_slogan must not exceed 120 characters.'):
+            _certificate_branding_payload({'company_slogan': 'x' * 121})
+        with self.assertRaisesMessage(ApiProblem, 'Unsupported certificate branding fields'):
+            _certificate_branding_payload({'logo_url': 'https://example.com/logo.png'})
+
+    def test_certificate_branding_upload_checks_image_file_signature(self):
+        valid_png = SimpleUploadedFile('logo.png', b'\x89PNG\r\n\x1a\nbody')
+        invalid_png = SimpleUploadedFile('logo.png', b'not a png file')
+        self.assertTrue(_image_signature_matches(valid_png, 'image/png'))
+        self.assertFalse(_image_signature_matches(invalid_png, 'image/png'))
 
     def test_course_timeframe_must_be_a_bounded_integer(self):
         self.assertEqual(
@@ -2975,6 +3033,7 @@ class LmsApiTests(TestCase):
             {'action': 'discussion_post', 'points': 2},
             {'action': 'lesson_comment', 'points': 2},
             {'action': 'assignment_review', 'points': 0},
+            {'action': 'quiz_completion', 'points': 0},
         ]}
         client = MagicMock()
         client.rpc.return_value.execute.return_value.data = settings
@@ -2994,6 +3053,7 @@ class LmsApiTests(TestCase):
             'discussion_post': 2,
             'lesson_comment': 2,
             'assignment_review': 0,
+            'quiz_completion': 0,
         }
         updated = {'results': [
             {'action': action, 'points': points}
@@ -3026,6 +3086,7 @@ class LmsApiTests(TestCase):
             'discussion_post': 2,
             'lesson_comment': 2,
             'assignment_review': 0,
+            'quiz_completion': 0,
         }
         response = self.client.put(
             '/api/xp/settings/',

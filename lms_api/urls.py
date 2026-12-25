@@ -81,6 +81,12 @@ urlpatterns = [
         name='api-certificate-qr',
     ),
     path('admin/certificates/', workflow_views.admin_certificates, name='api-admin-certificates'),
+    path('certificate-branding/', workflow_views.certificate_branding, name='api-certificate-branding'),
+    path(
+        'admin/certificate-branding/assets/',
+        workflow_views.certificate_branding_asset,
+        name='api-admin-certificate-branding-assets',
+    ),
     path('xp/', workflow_views.xp_events, name='api-xp-events'),
     path('xp/settings/', workflow_views.xp_settings, name='api-xp-settings'),
     path('analytics/student/', workflow_views.student_analytics, name='api-student-analytics'),

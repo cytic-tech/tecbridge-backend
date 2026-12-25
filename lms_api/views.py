@@ -37,11 +37,7 @@ TUTOR_COURSE_FIELDS = {
 }
 ADMIN_COURSE_FIELDS = TUTOR_COURSE_FIELDS | {'instructor_id'}
 COURSE_CERTIFICATE_TEMPLATES = {
-    'dark-gold-achievement',
-    'classic-completion',
-    'blue-achievement',
-    'navy-excellence',
-    'green-achievement',
+    'techbridge-achievement',
 }
 
 
@@ -422,7 +418,7 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
     ):
         raise ApiProblem(
             400,
-            'certificate_template must be one of the supported certificate designs.',
+            'certificate_template must be techbridge-achievement.',
         )
     if 'timeframe_days' in payload and (
         not isinstance(payload['timeframe_days'], int)

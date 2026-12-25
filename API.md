@@ -275,7 +275,7 @@ Creates a course. The authenticated profile must have the `Tutor` or `Admin` rol
 | `requirements` | array of strings | Optional course requirements; defaults to `[]` |
 | `thumbnail_url` | string or `null` | Optional public image URL; maximum 2048 characters. Tutors can upload one after creating the course. |
 | `certificate` | boolean | Optional; enables automatic certificate issuance after every course lesson is completed; defaults to `false` |
-| `certificate_template` | string | Optional certificate design: `dark-gold-achievement`, `classic-completion`, `blue-achievement`, `navy-excellence`, or `green-achievement`; defaults to `classic-completion` |
+| `certificate_template` | string | Optional; must be `techbridge-achievement`. TechBridge has one fixed certificate design. |
 | `timeframe_days` | integer | Optional; 1–3650 days, defaults to 30. Unfinished learners get one additional period of equal length. |
 | `weekly_plan` | array | Optional weekly plan; each item contains sequential `week_number`, non-empty `title` and `focus`, and `tasks` (each task has a unique UUID `id` and non-empty `title`). A task may also include `module_id`, or both `module_id` and `lesson_id`; references must belong to this course and the lesson must belong to the selected module. Set curriculum links using `PATCH` after creating the course and curriculum. |
 | `instructor_id` | UUID | Admin only; defaults to the admin's profile ID |
@@ -622,7 +622,15 @@ Invoke-RestMethod -Method Post `
   -Body $body
 ```
 
-For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Apply `20261215000000_course_certificate_template.sql` to persist each course's selected certificate design.
+For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Apply `20261225020000_single_techbridge_certificate.sql` to enforce the fixed certificate design and configure certificate branding.
+
+### Certificate branding
+
+| Endpoint | Method | Authentication | Description |
+| --- | --- | --- | --- |
+| `/api/certificate-branding/` | GET | Public | Read the logo URL, slogan, signature URL, and certification signatory details used on all certificates. |
+| `/api/certificate-branding/` | PUT | Admin | Update `company_slogan`, `signatory_name`, and `signatory_title`. |
+| `/api/admin/certificate-branding/assets/` | POST | Admin | Upload a `logo` or `signature` image using multipart fields `asset_type` and `file`. Logos use the profiles storage bucket and accept JPEG, PNG, or WebP; signatures must be PNG. Both are limited to 5 MB. |
 
 ## 7. Learning content and assessments
 
@@ -693,9 +701,9 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 
 | Route and method | Request body | Successful response |
 | --- | --- | --- |
-| `GET /categories/` | None; public, up to 100 sorted by name | `results[]`: `id`, `name`, `slug`, `description`, `created_at`, `updated_at` |
-| `POST /categories/` (Admin) | `name`, `slug` required; `description` optional | `category` with the category fields above |
-| `PATCH /categories/{id}/` (Admin) | One or more of `name`, `slug`, `description` | `category`; `DELETE` returns `deleted` |
+| `GET /categories/` | None; public, sorted by name | `results[]`: `id`, `name`, `slug`, `description`, `parent_id` (`null` for a main category), `created_at`, `updated_at` |
+| `POST /categories/` (Admin) | `name`, `slug` required; `description` optional; `parent_id` optional (must reference a top-level category) | `category` with the category fields above |
+| `PATCH /categories/{id}/` (Admin) | One or more of `name`, `slug`, `description`, `parent_id` | `category`; `DELETE` returns `deleted` |
 | `POST /uploads/profile-image/` | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | `avatar` public URL and `path`; updates the caller's profile |
 | `GET /courses/{id}/modules/` | None | `results[]`: `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at` |
 | `GET /courses/{id}/instructor/` | None; published course only | `instructor`: `id`, `first_name`, `second_name`, `avatar`, `country`, `socials` |
@@ -735,7 +743,7 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `GET /admin/certificates/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), or `certificate_id` UUID | `total`, `limit`, `offset`, `results[]`: certificate ID, learner name/email, course title, issue time |
 | `GET /xp/` (Student, Tutor, or Admin) | Optional `limit` (1–1,000, default 1,000) and `offset` (0–100,000, default 0) | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; exact `total_points`, `total_events`, `limit`, `offset` |
 | `GET /xp/settings/` (Admin) | None | `results[]`: `action`, `points` |
-| `PUT /xp/settings/` (Admin) | `settings` object with exactly `lesson_completion`, `course_completion`, `discussion_post`, `lesson_comment`, and `assignment_review` (integer points, 0–10,000) | Updated `results[]`: `action`, `points` |
+| `PUT /xp/settings/` (Admin) | `settings` object with exactly `lesson_completion`, `course_completion`, `discussion_post`, `lesson_comment`, `assignment_review`, and `quiz_completion` (integer points, 0–10,000) | Updated `results[]`: `action`, `points` |
 
 For `PATCH`/`DELETE` resource routes, the detail route table above lists the supported methods. `PATCH` accepts only the resource's editable fields from its create contract and requires at least one field. `GET` detail responses are wrapped as the singular object name (for example `{"lesson":{...}}`). Resource list endpoints return the same fields as their corresponding detail objects unless the table above specifies a reduced field set.
 
@@ -747,7 +755,7 @@ For `PATCH`/`DELETE` resource routes, the detail route table above lists the sup
 
 `PATCH /discussions/{id}/` accepts `title`; `PATCH /posts/{id}/` accepts `body`; `PATCH /comments/{id}/` accepts `description` and/or `upload_url`. Authors may edit/delete their own discussion, post, or comment; course staff may also edit/delete items for their course. Students can create discussions and replies only in courses where they are enrolled. Tutors can read published courses and participate in their forums, but can manage course content and forum setup only for courses assigned to them. Lesson comments require a learner enrollment.
 
-The endpoint limits are intentional: categories 100; course list 50; modules 100; lessons 200; quizzes 100; quiz attempts 200; assignments 100; submissions 200; discussions 200; posts 500; comments 500; certificates 200 for students/500 for course staff; Admin user directory 100 per page; Admin certificate list 500 per page; XP history 1,000 per page. XP totals aggregate the complete ledger independently of the page size. Analytics use bounded internal data reads.
+The endpoint limits are intentional: course list 50; modules 100; lessons 200; quizzes 100; quiz attempts 200; assignments 100; submissions 200; discussions 200; posts 500; comments 500; certificates 200 for students/500 for course staff; Admin user directory 100 per page; Admin certificate list 500 per page; XP history 1,000 per page. XP totals aggregate the complete ledger independently of the page size. Analytics use bounded internal data reads.
 
 #### Read models and analytics response fields
 

@@ -88,6 +88,10 @@ ASSIGNMENT_FILE_TYPES = {
 PROFILE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 RESOURCE_MAX_BYTES = 100 * 1024 * 1024
 RESOURCE_SIGNED_URL_TTL = 3600
+CERTIFICATE_BRANDING_BUCKET = 'certificate-branding'
+CERTIFICATE_BRANDING_FIELDS = (
+    'company_slogan,logo_url,signature_url,signatory_name,signatory_title,updated_at'
+)
 
 
 def _client(request: HttpRequest):
@@ -344,6 +348,43 @@ def _upload_details(
     return uploaded_file, extension, content_type
 
 
+def _image_signature_matches(uploaded_file: UploadedFile, content_type: str) -> bool:
+    uploaded_file.seek(0)
+    header = uploaded_file.read(12)
+    uploaded_file.seek(0)
+    if content_type == 'image/jpeg':
+        return header.startswith(b'\xff\xd8\xff')
+    if content_type == 'image/png':
+        return header.startswith(b'\x89PNG\r\n\x1a\n')
+    if content_type == 'image/webp':
+        return header.startswith(b'RIFF') and header[8:12] == b'WEBP'
+    return False
+
+
+def _certificate_branding_payload(payload: dict) -> dict:
+    payload = _allowed(
+        payload,
+        {'company_slogan', 'signatory_name', 'signatory_title'},
+        'certificate branding',
+    )
+    limits = {
+        'company_slogan': 120,
+        'signatory_name': 100,
+        'signatory_title': 100,
+    }
+    result = {}
+    for field, maximum in limits.items():
+        if field in payload:
+            _text(payload, field, allow_empty=True)
+            value = payload[field].strip()
+            if len(value) > maximum:
+                raise ApiProblem(400, f'{field} must not exceed {maximum} characters.')
+            result[field] = value
+    if not result:
+        raise ApiProblem(400, 'At least one certificate branding field is required.')
+    return result
+
+
 def _upload_payload(uploaded_file: UploadedFile) -> bytes | str:
     if isinstance(uploaded_file, TemporaryUploadedFile):
         return uploaded_file.temporary_file_path()
@@ -394,18 +435,36 @@ def _remove_storage_object(client, bucket_name: str, path: str):
         logger.exception('Could not remove an incomplete Supabase Storage upload.')
 
 
+def _validate_category_parent(client, parent_id, category_id: str | None = None):
+    if parent_id is None:
+        return None
+    parent_id = _uuid(parent_id, 'parent_id')
+    if category_id and parent_id == category_id:
+        raise ApiProblem(400, 'A category cannot be its own parent.')
+    parent = _get_one(client, 'categories', 'id,parent_id', id=parent_id)
+    if not parent or parent.get('parent_id') is not None:
+        raise ApiProblem(400, 'parent_id must reference a top-level category.')
+    if category_id and client.table('categories').select('id').eq(
+        'parent_id', category_id
+    ).limit(1).execute().data:
+        raise ApiProblem(400, 'A category with subcategories cannot become a subcategory.')
+    return parent_id
+
+
 @api_errors
 @api_methods('GET', 'POST')
 def categories(request: HttpRequest):
     if request.method == 'GET':
         rows = _all_rows(_client(request).table('categories').select(
-            'id,name,slug,description,created_at,updated_at'
-        ).order('name').limit(100))
+            'id,name,slug,description,parent_id,created_at,updated_at'
+        ).order('name'))
         return JsonResponse({'results': rows})
 
     client, profile = _authenticated_user(request)
     _require_role(profile, 'admin')
-    payload = _allowed(_json_body(request), {'name', 'slug', 'description'}, 'category')
+    payload = _allowed(
+        _json_body(request), {'name', 'slug', 'description', 'parent_id'}, 'category'
+    )
     for field in ('name', 'slug'):
         _text(payload, field, required=True)
     _text(payload, 'description', allow_empty=True)
@@ -413,13 +472,14 @@ def categories(request: HttpRequest):
         'name': payload['name'].strip(),
         'slug': payload['slug'].strip(),
         'description': payload.get('description', ''),
+        'parent_id': _validate_category_parent(client, payload.get('parent_id')),
     }
     return JsonResponse({
         'category': _insert(
             client,
             'categories',
             record,
-            'id,name,slug,description,created_at,updated_at',
+            'id,name,slug,description,parent_id,created_at,updated_at',
         ),
     }, status=201)
 
@@ -548,7 +608,9 @@ def category_detail(request: HttpRequest, category_id: str):
     if request.method == 'DELETE':
         _delete(client, 'categories', category_id)
         return JsonResponse({'deleted': True})
-    payload = _allowed(_json_body(request), {'name', 'slug', 'description'}, 'category')
+    payload = _allowed(
+        _json_body(request), {'name', 'slug', 'description', 'parent_id'}, 'category'
+    )
     if not payload:
         raise ApiProblem(400, 'Provide at least one category field to update.')
     for field in ('name', 'slug'):
@@ -556,13 +618,17 @@ def category_detail(request: HttpRequest, category_id: str):
         if field in payload:
             payload[field] = payload[field].strip()
     _text(payload, 'description', allow_empty=True)
+    if 'parent_id' in payload:
+        payload['parent_id'] = _validate_category_parent(
+            client, payload['parent_id'], category_id
+        )
     return JsonResponse({
         'category': _update(
             client,
             'categories',
             category_id,
             payload,
-            'id,name,slug,description,created_at,updated_at',
+            'id,name,slug,description,parent_id,created_at,updated_at',
         ),
     })
 
@@ -1822,6 +1888,90 @@ def admin_certificates(request: HttpRequest):
 
 
 @api_errors
+@api_methods('GET', 'PUT')
+def certificate_branding(request: HttpRequest):
+    if request.method == 'GET':
+        client = _client(request)
+        branding = _get_one(client, 'lms_certificate_branding', CERTIFICATE_BRANDING_FIELDS, id=1)
+        if not branding:
+            raise ApiProblem(503, 'Certificate branding settings are not initialized.')
+        return JsonResponse({'branding': branding})
+
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    payload = _certificate_branding_payload(_json_body(request))
+    rows = (
+        client.table('lms_certificate_branding')
+        .update(payload)
+        .eq('id', 1)
+        .select(CERTIFICATE_BRANDING_FIELDS)
+        .execute()
+        .data
+    )
+    if not rows:
+        raise ApiProblem(500, 'Certificate branding settings could not be saved.')
+    return JsonResponse({'branding': rows[0]})
+
+
+@api_errors
+@api_methods('POST')
+def certificate_branding_asset(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    asset_type = request.POST.get('asset_type')
+    asset_fields = {'logo': 'logo_url', 'signature': 'signature_url'}
+    if asset_type not in asset_fields:
+        raise ApiProblem(400, 'asset_type must be logo or signature.')
+
+    allowed_types = (
+        PROFILE_IMAGE_TYPES
+        if asset_type == 'logo'
+        else {'.png': 'image/png'}
+    )
+    uploaded_file, extension, content_type = _upload_details(
+        request,
+        allowed_types,
+        PROFILE_IMAGE_MAX_BYTES,
+        'Certificate branding image',
+    )
+    if asset_type == 'signature' and extension != '.png':
+        raise ApiProblem(415, 'Certificate signatures must be PNG files.')
+    if not _image_signature_matches(uploaded_file, content_type):
+        raise ApiProblem(415, 'The uploaded image contents do not match its file type.')
+
+    path = f'{asset_type}/{uuid4().hex}{extension}'
+    bucket_name = (
+        PROFILE_IMAGE_BUCKET
+        if asset_type == 'logo'
+        else CERTIFICATE_BRANDING_BUCKET
+    )
+    _upload_to_storage(
+        client,
+        bucket_name,
+        path,
+        uploaded_file,
+        content_type,
+    )
+    image_url = client.storage.from_(bucket_name).get_public_url(path)
+    try:
+        rows = (
+            client.table('lms_certificate_branding')
+            .update({asset_fields[asset_type]: image_url})
+            .eq('id', 1)
+            .select(CERTIFICATE_BRANDING_FIELDS)
+            .execute()
+            .data
+        )
+    except APIError:
+        _remove_storage_object(client, bucket_name, path)
+        raise
+    if not rows:
+        _remove_storage_object(client, bucket_name, path)
+        raise ApiProblem(500, 'Certificate branding image could not be saved.')
+    return JsonResponse({'branding': rows[0]}, status=201)
+
+
+@api_errors
 @api_methods('GET')
 def xp_events(request: HttpRequest):
     client = _authenticated_client(request)
@@ -1862,12 +2012,13 @@ def xp_settings(request: HttpRequest):
             'discussion_post',
             'lesson_comment',
             'assignment_review',
+            'quiz_completion',
         }
         if not isinstance(settings, dict) or set(settings) != expected_actions:
             raise ApiProblem(
                 400,
                 'settings must include lesson_completion, course_completion, '
-                'discussion_post, lesson_comment, and assignment_review only.',
+                'discussion_post, lesson_comment, assignment_review, and quiz_completion only.',
             )
         for action, points in settings.items():
             if (
