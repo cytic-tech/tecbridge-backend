@@ -39,7 +39,7 @@ The client signs in or signs up with Supabase Auth and sends its access token to
 
 The Auth trigger migration creates a `public.users` profile after Supabase Auth creates an account. New profiles receive the `Student` role by default. If signup user metadata sets `role` to `Tutor` (case-insensitive), the profile receives the `Tutor` role; the Tutor app sends this metadata. Other role values, including `Admin`, default to `Student`. The trigger only runs for new Auth users, so applying it does not change existing profiles. It also reads optional `first_name` and `second_name` from user metadata. Profiles do not contain a password hash; Supabase Auth owns passwords.
 
-The Admin portal is login-only. Admin accounts cannot self-register; assign Admin access through a trusted administrative process.
+The Admin portal uses Supabase Auth for signup and login. A signup requesting `role: "Admin"` is recorded as a pending request, but the profile remains `Student` and cannot use Admin-only APIs until an existing Admin approves it. Approval atomically changes the profile role to `Admin`; user-supplied metadata can never grant Admin access by itself.
 
 ### Sign-up and email confirmation
 
@@ -47,11 +47,28 @@ Account creation, sign-in, and confirmation emails are handled by Supabase Auth,
 
 For reliable confirmation:
 
-- In Supabase Auth URL settings, allow each production callback URL: `https://<student-portal>/verify-email` and `https://<tutor-portal>/verify-email`. Also allow their local development equivalents.
-- The Student and Tutor portals show a custom check-your-email state, support resending the confirmation email, and return users to a branded verification page.
+- In Supabase Auth URL settings, allow each production callback URL: `https://<student-portal>/verify-email`, `https://<tutor-portal>/verify-email`, and `https://<admin-portal>/verify-email`. Also allow their local development equivalents.
+- The Student, Tutor, and Admin portals show a custom check-your-email state, support resending the confirmation email, and return users to a branded verification page.
 - In Supabase Auth > Email Templates > Confirm signup, customize the email HTML as desired and keep the `{{ .ConfirmationURL }}` link so Supabase can verify the token and redirect to the portal callback.
 - For production delivery, configure a verified sender and SMTP provider, and test the confirmation email delivery and spam handling.
-- Keep email confirmation enabled in production. New signups receive the `Student` role by default; Tutor signups request `role: "Tutor"`. `Admin` access remains assigned through a trusted administrative process.
+- Keep email confirmation enabled in production. New signups receive the `Student` role by default; Tutor signups request `role: "Tutor"`; Admin signups request approval with `role: "Admin"` and remain Students until an existing Admin approves them.
+
+The Admin portal can use the same Supabase Auth signup and password-login calls shown below. Request Admin approval by setting `role: "Admin"` in signup metadata:
+
+```ts
+const { data, error } = await supabase.auth.signUp({
+  email,
+  password,
+  options: {
+    data: { first_name, second_name, role: "Admin" },
+    emailRedirectTo: `${window.location.origin}/verify-email`,
+  },
+});
+if (error) throw error;
+// Show the confirmation/pending-approval state; this is not an Admin session.
+```
+
+After email confirmation, the applicant can sign in normally. `/me/` reports `admin_signup_status: "pending"` and `role: "Student"` until an existing Admin approves the request. The Admin portal lists requests from `GET /admin/signup-requests/` and approves one with `POST /admin/signup-requests/{user_id}/approve/`. The applicant's existing session then reflects the new role on subsequent API requests.
 
 #### Frontend Auth flow (Supabase JS)
 
@@ -128,7 +145,7 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 
 #### API scope and browser integration limits
 
-- `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is an Admin-only directory with role filtering, bounded search, and pagination. Admins can change another user's role with `PATCH /admin/users/{user_id}/role/`; database checks prevent self-demotion and demotion of the last Admin. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`.
+- `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is an Admin-only directory with role filtering, bounded search, and pagination. Admin signup requests are listed at `GET /admin/signup-requests/` and approved through `POST /admin/signup-requests/{user_id}/approve/`. Admins can also change another user's role with `PATCH /admin/users/{user_id}/role/`; database checks prevent self-demotion and demotion of the last Admin. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`; Admin signup requests stay `Student` until approved.
 - There is no Django signup, login, logout, confirmation, or password-reset endpoint. Use Supabase Auth directly.
 - `POST /uploads/profile-image/` stores the caller's image in `Profile_Images` and updates their own avatar. Course staff upload lesson/note files to `Resources`; private resource URLs are issued to enrolled students, course staff, and Tutors learning from published courses.
 - Browser requests from other origins are restricted to `CORS_ALLOWED_ORIGINS`, a comma-separated list of exact frontend origins including the scheme and no trailing slash. Configure the deployed Landing, Student, Tutor, and Admin origins in the hosting environment. Django Admin cookie requests may also require `CSRF_TRUSTED_ORIGINS`. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
@@ -140,7 +157,7 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 | Tutor | Browse published courses and participate in their forums; enroll as a learner and track progress/quiz attempts only in another Tutor's published course; configure their MakyPay payout destination; manage their own course content, assessments, submissions, forums, and certificates; view analytics for their courses |
 | Admin | Read the bounded user directory; create and manage courses; configure the platform course-sale commission; enroll as a learner in any published course and track learner progress; manage course content, assessments, submissions, forums, and certificates; view platform statistics and analytics |
 
-Users can self-register for the Tutor role by submitting `role: "Tutor"` in Supabase Auth signup metadata; the Tutor app does this by default. User metadata cannot grant Admin access. Only an authenticated Admin can change an existing user's role, and role changes are recorded in the Admin audit log. All workflow requests use the caller's access token, and Supabase RLS remains active. Quiz answer keys are never selectable by client roles; quiz grading and completion XP run through restricted database functions.
+Users can self-register for the Tutor role by submitting `role: "Tutor"` in Supabase Auth signup metadata; the Tutor app does this by default. Admin signup metadata only creates a pending request; only an existing authenticated Admin can approve that request and grant the Admin role. Role changes are recorded in the Admin audit log. All workflow requests use the caller's access token, and Supabase RLS remains active. Quiz answer keys are never selectable by client roles; quiz grading and completion XP run through restricted database functions.
 
 ## 4. Endpoints
 
@@ -372,7 +389,7 @@ Uploads a JPG/JPEG, PNG, or WebP thumbnail (maximum 5 MB) for an existing course
 
 ### `GET /me/`
 
-Returns the caller's own profile. The response includes `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, and `bio`. It does not expose a password hash or date of birth.
+Returns the caller's own profile. The response includes `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, and `bio`; `admin_signup_status` is also included and is `pending` while an Admin signup awaits approval. It does not expose a password hash or date of birth.
 
 **Authentication:** any authenticated profile.
 
@@ -389,6 +406,7 @@ Returns the caller's own profile. The response includes `id`, `first_name`, `sec
     "country": null,
     "socials": {},
     "role": "Student",
+    "admin_signup_status": "not_requested",
     "avatar": null,
     "bio": ""
   }
@@ -581,7 +599,7 @@ $session = Invoke-RestMethod -Method Post `
 $token = $session.access_token
 ```
 
-New accounts receive the `Student` role by default via the migration's Auth trigger. Sign up through the Tutor app to create an account with the `Tutor` role. Admin roles must still be assigned through a trusted process.
+New accounts receive the `Student` role by default via the migration's Auth trigger. Sign up through the Tutor app to create an account with the `Tutor` role. Admin signups must be approved by an existing Admin before the profile becomes `Admin`.
 
 ### Call authenticated endpoints
 
@@ -711,6 +729,8 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `GET /certificates/{certificate_id}/qr/` (public) | `certificate_id` UUID | SVG QR code linking to the public verification endpoint; unknown IDs return `404` |
 | `GET /admin/users/` (Admin) | Optional `role` (`admin`, `tutor`/`instructor`, `student`), `search` (up to 100 safe characters), `limit` (1–100, default 50), and `offset` (0–100,000, default 0) | `total`, `limit`, `offset`, `results[]`: profile fields and `created_at` |
 | `PATCH /admin/users/{user_id}/role/` (Admin) | JSON `{"role":"Student"}`, `{"role":"Tutor"}`, or `{"role":"Admin"}` | `user`: `id`, names, email, and updated role |
+| `GET /admin/signup-requests/` (Admin) | Optional `limit` (1–100, default 50), `offset` (0–100,000, default 0) | `total`, `limit`, `offset`, `results[]`: pending applicant `id`, names, email, `created_at` |
+| `POST /admin/signup-requests/{user_id}/approve/` (Admin) | No body | Approved `user`: `id`, names, email, `role: "Admin"`, and `admin_signup_status: "approved"` |
 | `GET /admin/audit-logs/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), exact `action`, and `entity_type` (`users`, `course`, `categories`, `module`, `lesson`, `quizzes`, `question`, `answer_options`, `assignment`, `assignment_upload`, `enrollment`, `forums`, `discussions`, `posts`, `comments`, `certificate`, `lms_xp_settings`, `lms_payment_settings`) | `total`, `limit`, `offset`, `results[]`: actor, action, entity, safe before/after fields, timestamp |
 | `GET /admin/certificates/` (Admin) | Optional `limit` (1–500, default 50), `offset` (0–100,000, default 0), or `certificate_id` UUID | `total`, `limit`, `offset`, `results[]`: certificate ID, learner name/email, course title, issue time |
 | `GET /xp/` (Student, Tutor, or Admin) | Optional `limit` (1–1,000, default 1,000) and `offset` (0–100,000, default 0) | `results[]`: `id`, `user_id`, `source_type`, `source_id`, `points`; exact `total_points`, `total_events`, `limit`, `offset` |
@@ -854,9 +874,10 @@ Supabase Auth remains the login provider. Live verification requires separate ac
 
 | Scenario | Required result |
 |---|---|
-| Student signup with valid email and password | Confirmation behavior follows project Auth settings; no Admin role is assigned |
+| Student signup with valid email and password | Confirmation behavior follows project Auth settings; profile receives `Student` |
 | Tutor signup metadata | Public profile receives `Tutor` role |
-| Admin signup metadata | Public profile remains `Student`; Admin access requires trusted assignment |
+| Admin signup metadata | Public profile receives `Student` with `admin_signup_status: "pending"` |
+| Existing Admin approves pending signup | Profile role becomes `Admin`, status becomes `approved`, and role change is audited |
 | Missing or expired bearer token | `401` |
 | Valid token for an account without a profile | `403` |
 | Password login after confirmation | Returns Supabase session; API accepts the access token |

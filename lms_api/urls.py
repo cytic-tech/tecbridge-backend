@@ -10,6 +10,12 @@ urlpatterns = [
     path('me/', views.me, name='api-me'),
     path('admin/users/', views.admin_users, name='api-admin-users'),
     path('admin/users/<str:user_id>/role/', views.admin_user_role, name='api-admin-user-role'),
+    path('admin/signup-requests/', views.admin_signup_requests, name='api-admin-signup-requests'),
+    path(
+        'admin/signup-requests/<str:user_id>/approve/',
+        views.admin_approve_signup_request,
+        name='api-admin-approve-signup-request',
+    ),
     path('admin/audit-logs/', workflow_views.admin_audit_logs, name='api-admin-audit-logs'),
     path('admin/payments/settings/', payment_views.admin_payment_settings, name='api-admin-payment-settings'),
     path('courses/', views.courses, name='api-courses'),

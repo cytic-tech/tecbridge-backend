@@ -110,8 +110,8 @@
             </tbody>
           </table>
         </div>
-        <p class="note"><strong>Account safety:</strong> New Auth users receive the <code>Student</code> role through the database trigger. Assigning Tutor/Admin roles requires a trusted administrator. Passwords are managed only by Supabase Auth; never use the service-role key in the API client.</p>
-        <p class="note"><strong>Email confirmation:</strong> Student and Tutor sign-up use Supabase Auth. Allow each portal's <code>/verify-email</code> callback in Supabase Auth URL settings; the portals show custom check-your-email and verified/expired-link screens, and support resending confirmation. Configure a verified sender/SMTP provider and customize the Confirm signup email template while retaining <code>{{ .ConfirmationURL }}</code>.</p>
+        <p class="note"><strong>Account safety:</strong> New Auth users receive the <code>Student</code> role through the database trigger. Tutor signups can request <code>Tutor</code>. Admin signups can request approval, but remain Students until an existing Admin approves them. Passwords are managed only by Supabase Auth; never use the service-role key in the API client.</p>
+        <p class="note"><strong>Email confirmation:</strong> Student, Tutor, and Admin sign-up use Supabase Auth. Allow each portal's <code>/verify-email</code> callback in Supabase Auth URL settings; the portals show custom check-your-email and verified/expired-link screens, and support resending confirmation. Configure a verified sender/SMTP provider and customize the Confirm signup email template while retaining <code>{{ .ConfirmationURL }}</code>.</p>
         <h3>Student sign-up and sign-in</h3>
         <p>Use the Supabase client SDK for identity flows. The <code>/verify-email</code> redirect URL must be allowlisted in Supabase Auth. With email confirmation enabled, sign-up can return without a session; show a check-your-email message instead of navigating to authenticated pages. The TechBridge portal callback confirms the returned session and displays its custom verification state.</p>
         <div class="code-block">
@@ -129,6 +129,20 @@ if (error) throw error;
 if (!data.session) {
   // Show “check your email”.
 }</code></pre>
+        </div>
+        <p>For an Admin account, use the same Supabase Auth signup and password-login flow, but request the role in signup metadata. The account remains a Student until an existing Admin approves it. After signing in, read <code>/api/me/</code> to check <code>admin_signup_status</code>.</p>
+        <div class="code-block">
+          <div class="code-title">SUPABASE JS · ADMIN SIGN-UP REQUEST</div>
+          <pre><code>const { data, error } = await supabase.auth.signUp({
+  email,
+  password,
+  options: {
+    data: { first_name, second_name, role: "Admin" },
+    emailRedirectTo: redirectTo,
+  },
+});
+if (error) throw error;
+// Show email confirmation and pending Admin approval; do not enter the Admin portal.</code></pre>
         </div>
         <div class="code-block">
           <div class="code-title">SUPABASE JS · SIGN-IN, RESEND, PASSWORD RECOVERY</div>
@@ -471,6 +485,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/certificates/{certificate_id}/verify/</code><br><code>/api/certificates/{certificate_id}/qr/</code></td><td>GET<br>GET</td><td>Publicly verify an issued certificate or retrieve its SVG QR code. Verification returns the recipient name, course title, issue time, and validity.</td></tr>
               <tr><td><code>/api/admin/certificates/</code></td><td>GET</td><td>Admin-only paginated certificate directory and UUID verification; revocation is not supported by the current schema.</td></tr>
               <tr><td><code>/api/admin/users/</code><br><code>/api/admin/users/{user_id}/role/</code></td><td>GET<br>PATCH</td><td>Admin-only profile directory; Admins can update another user's role. Self-demotion and demotion of the last Admin are blocked.</td></tr>
+              <tr><td><code>/api/admin/signup-requests/</code><br><code>/api/admin/signup-requests/{user_id}/approve/</code></td><td>GET<br>POST</td><td>Admins review pending signup requests and approve an applicant, granting the Admin role.</td></tr>
               <tr><td><code>/api/admin/audit-logs/</code></td><td>GET</td><td>Admin-only paginated history of role, course, grading, certificate, and XP-policy changes.</td></tr>
               <tr><td><code>/api/xp/</code></td><td>GET</td><td>Paginated personal XP history with the exact total and event count.</td></tr>
               <tr><td><code>/api/xp/settings/</code></td><td>GET, PUT</td><td>Admins manage XP awarded for lesson/course completion, forum posts, and lesson comments.</td></tr>

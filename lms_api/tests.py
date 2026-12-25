@@ -505,6 +505,14 @@ class LmsApiTests(TestCase):
             response.json()['endpoints'],
         )
         self.assertIn(
+            {'method': 'GET', 'path': '/api/admin/signup-requests/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'POST', 'path': '/api/admin/signup-requests/{user_id}/approve/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
             {'method': 'GET', 'path': '/api/admin/certificates/'},
             response.json()['endpoints'],
         )
@@ -713,6 +721,77 @@ class LmsApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         client.rpc.assert_not_called()
+
+    @patch('lms_api.views._authenticated_user')
+    def test_admin_signup_requests_are_paginated_and_admin_only(self, authenticated_user):
+        applicant = {
+            'id': str(uuid4()),
+            'first_name': 'Alex',
+            'second_name': 'Example',
+            'email': 'alex@example.test',
+            'created_at': '2026-12-25T10:00:00+00:00',
+        }
+        client = MagicMock()
+        query = client.table.return_value.select.return_value
+        query.eq.return_value.order.return_value.range.return_value.execute.return_value = (
+            SimpleNamespace(count=1, data=[applicant])
+        )
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Admin'})
+
+        response = self.client.get('/api/admin/signup-requests/?limit=10&offset=20')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            'total': 1,
+            'limit': 10,
+            'offset': 20,
+            'results': [applicant],
+        })
+        client.table.assert_called_once_with('users')
+        client.table.return_value.select.assert_called_once_with(
+            'id,first_name,second_name,email,created_at',
+            count='exact',
+        )
+        query.eq.assert_called_once_with('admin_signup_status', 'pending')
+        query.eq.return_value.order.assert_called_once_with('created_at', desc=True)
+        query.eq.return_value.order.return_value.range.assert_called_once_with(20, 29)
+
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Student'})
+        response = self.client.get('/api/admin/signup-requests/')
+        self.assertEqual(response.status_code, 403)
+
+    @patch('lms_api.views._authenticated_user')
+    def test_admin_can_approve_pending_signup_request(self, authenticated_user):
+        user_id = str(uuid4())
+        approved_user = {
+            'id': user_id,
+            'first_name': 'Alex',
+            'second_name': 'Example',
+            'email': 'alex@example.test',
+            'role': 'Admin',
+            'admin_signup_status': 'approved',
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = {'user': approved_user}
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Admin'})
+
+        response = self.client.post(f'/api/admin/signup-requests/{user_id}/approve/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'user': approved_user})
+        client.rpc.assert_called_once_with(
+            'approve_admin_signup_request',
+            {'p_user_id': user_id},
+        )
+
+        response = self.client.post('/api/admin/signup-requests/not-a-uuid/approve/')
+        self.assertEqual(response.status_code, 400)
+        client.rpc.assert_called_once()
+
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
+        response = self.client.post(f'/api/admin/signup-requests/{user_id}/approve/')
+        self.assertEqual(response.status_code, 403)
+        client.rpc.assert_called_once()
 
     @patch('lms_api.workflow_views._authenticated_user')
     def test_admin_certificate_list_is_paginated_and_enriched(self, authenticated_user):

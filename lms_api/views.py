@@ -27,6 +27,7 @@ COURSE_FIELDS = (
     'timeframe_days,weekly_plan,created_at,updated_at'
 )
 ADMIN_DIRECTORY_FIELDS = 'id,first_name,second_name,email,role,avatar,bio,created_at'
+ADMIN_SIGNUP_REQUEST_FIELDS = 'id,first_name,second_name,email,created_at'
 COURSE_STATUSES = {'Draft', 'Published', 'Cancelled'}
 COURSE_LEVELS = {'General', 'Fundamental', 'Intermediate', 'Advanced'}
 TUTOR_COURSE_FIELDS = {
@@ -132,6 +133,8 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/health/'},
             {'method': 'GET', 'path': '/api/admin/users/'},
             {'method': 'PATCH', 'path': '/api/admin/users/{user_id}/role/'},
+            {'method': 'GET', 'path': '/api/admin/signup-requests/'},
+            {'method': 'POST', 'path': '/api/admin/signup-requests/{user_id}/approve/'},
             {'method': 'GET', 'path': '/api/admin/audit-logs/'},
             {'method': 'GET, PUT', 'path': '/api/admin/payments/settings/'},
             {'method': 'GET', 'path': '/api/payments/history/'},
@@ -293,6 +296,56 @@ def admin_user_role(request: HttpRequest, user_id: str):
         or not isinstance(response.data.get('user'), dict)
     ):
         raise ApiProblem(502, 'The user role could not be updated.')
+    return JsonResponse(response.data)
+
+
+@api_errors
+@api_methods('GET')
+def admin_signup_requests(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+
+    raw_limit = request.GET.get('limit', '50')
+    if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 100:
+        raise ApiProblem(400, 'limit must be an integer between 1 and 100.')
+    limit = int(raw_limit)
+
+    raw_offset = request.GET.get('offset', '0')
+    if not raw_offset.isascii() or not raw_offset.isdigit() or int(raw_offset) > 100000:
+        raise ApiProblem(400, 'offset must be an integer between 0 and 100000.')
+    offset = int(raw_offset)
+
+    response = (
+        client.table('users')
+        .select(ADMIN_SIGNUP_REQUEST_FIELDS, count='exact')
+        .eq('admin_signup_status', 'pending')
+        .order('created_at', desc=True)
+        .range(offset, offset + limit - 1)
+        .execute()
+    )
+    return JsonResponse({
+        'total': response.count or 0,
+        'limit': limit,
+        'offset': offset,
+        'results': response.data,
+    })
+
+
+@api_errors
+@api_methods('POST')
+def admin_approve_signup_request(request: HttpRequest, user_id: str):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    response = client.rpc(
+        'approve_admin_signup_request',
+        {'p_user_id': _uuid(user_id, 'user_id')},
+    ).execute()
+    if (
+        response is None
+        or not isinstance(response.data, dict)
+        or not isinstance(response.data.get('user'), dict)
+    ):
+        raise ApiProblem(502, 'The Admin signup request could not be approved.')
     return JsonResponse(response.data)
 
 
