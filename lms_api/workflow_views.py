@@ -5,6 +5,7 @@ from pathlib import Path
 from io import BytesIO
 from urllib.parse import urlsplit
 from uuid import uuid4
+import httpx
 
 from django.core.files.uploadedfile import TemporaryUploadedFile, UploadedFile
 from django.http import HttpRequest, HttpResponse, JsonResponse
@@ -88,6 +89,8 @@ ASSIGNMENT_FILE_TYPES = {
 PROFILE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 RESOURCE_MAX_BYTES = 100 * 1024 * 1024
 RESOURCE_SIGNED_URL_TTL = 3600
+PASSWORD_RESET_TIMEOUT_SECONDS = 15
+PASSWORD_RESET_RETRY_STATUSES = {502, 503, 504}
 CERTIFICATE_BRANDING_BUCKET = 'certificate-branding'
 CERTIFICATE_BRANDING_FIELDS = (
     'company_slogan,logo_url,signature_url,signatory_name,signatory_title,updated_at'
@@ -1969,6 +1972,71 @@ def certificate_branding_asset(request: HttpRequest):
         _remove_storage_object(client, bucket_name, path)
         raise ApiProblem(500, 'Certificate branding image could not be saved.')
     return JsonResponse({'branding': rows[0]}, status=201)
+
+
+@api_errors
+@api_methods('POST')
+def password_reset(request: HttpRequest):
+    payload = _allowed(_json_body(request), {'email', 'redirect_to'}, 'password reset')
+    email = _body_string(payload, 'email')
+    redirect_to = _body_string(payload, 'redirect_to')
+    if not re.match(r'^https?://', redirect_to, re.I):
+        raise ApiProblem(400, 'redirect_to must be an HTTP(S) URL.')
+
+    supabase_url = os.environ.get('SUPABASE_URL', '').strip().rstrip('/')
+    anon_key = os.environ.get('SUPABASE_ANON_KEY', '').strip()
+    if not supabase_url or not anon_key:
+        raise ApiProblem(503, 'Password reset is temporarily unavailable.')
+
+    headers = {
+        'apikey': anon_key,
+        'Authorization': f'Bearer {anon_key}',
+        'Content-Type': 'application/json',
+    }
+    body = {'email': email, 'redirect_to': redirect_to}
+    last_error = None
+    with httpx.Client(timeout=PASSWORD_RESET_TIMEOUT_SECONDS) as client:
+        for attempt in range(2):
+            try:
+                response = client.post(
+                    f'{supabase_url}/auth/v1/recover',
+                    headers=headers,
+                    json=body,
+                )
+            except httpx.TransportError as error:
+                last_error = error
+                if attempt == 0:
+                    continue
+                raise ApiProblem(503, 'Password reset is temporarily unavailable. Please try again.') from error
+
+            if response.status_code in PASSWORD_RESET_RETRY_STATUSES and attempt == 0:
+                continue
+            if response.status_code in {200, 201, 202, 204}:
+                return JsonResponse({'sent': True})
+            if response.status_code in PASSWORD_RESET_RETRY_STATUSES:
+                raise ApiProblem(503, 'Password reset is temporarily unavailable. Please try again.')
+
+            try:
+                upstream = response.json()
+            except ValueError:
+                upstream = {}
+            message = (
+                upstream.get('msg')
+                or upstream.get('error_description')
+                or upstream.get('message')
+                or upstream.get('error')
+            )
+            if isinstance(message, str) and message:
+                raise ApiProblem(
+                    400 if 400 <= response.status_code < 500 else 503,
+                    message,
+                )
+            raise ApiProblem(
+                400 if 400 <= response.status_code < 500 else 503,
+                'Password reset could not be completed.',
+            )
+
+    raise ApiProblem(503, 'Password reset is temporarily unavailable. Please try again.') from last_error
 
 
 @api_errors

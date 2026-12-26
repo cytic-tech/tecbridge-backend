@@ -7,6 +7,11 @@ urlpatterns = [
     path('docs/', views.api_docs, name='api-docs'),
     path('health/', views.health, name='api-health'),
     path('ready/', views.readiness, name='api-ready'),
+    path(
+        'auth/password-reset/',
+        workflow_views.password_reset,
+        name='api-password-reset',
+    ),
     path('me/', views.me, name='api-me'),
     path('admin/users/', views.admin_users, name='api-admin-users'),
     path('admin/users/<str:user_id>/role/', views.admin_user_role, name='api-admin-user-role'),
