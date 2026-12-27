@@ -765,7 +765,7 @@ def module_lessons(request: HttpRequest, module_id: str):
     _require_course_staff(client, profile, course_id)
     payload = _allowed(
         _json_body(request),
-        {'title', 'position', 'type', 'notes', 'content_url', 'xp_value'},
+        {'title', 'position', 'type', 'notes', 'content_url', 'xp_value', 'module_id'},
         'lesson',
     )
     for field in ('title', 'type'):
@@ -816,6 +816,11 @@ def lesson_detail(request: HttpRequest, lesson_id: str):
     _text(payload, 'title')
     _integer(payload, 'position')
     _integer(payload, 'xp_value')
+    if 'module_id' in payload:
+        payload['module_id'] = _uuid(payload['module_id'], 'module_id')
+        target_course_id = _course_for_module(client, payload['module_id'])
+        if target_course_id != course_id:
+            raise ApiProblem(400, 'The target module must belong to the same course.')
     if 'type' in payload:
         _text(payload, 'type')
         if payload['type'] not in LESSON_TYPES:

@@ -28,7 +28,7 @@ COURSE_FIELDS = (
 )
 ADMIN_DIRECTORY_FIELDS = 'id,first_name,second_name,email,role,avatar,bio,created_at'
 ADMIN_SIGNUP_REQUEST_FIELDS = 'id,first_name,second_name,email,created_at'
-COURSE_STATUSES = {'Draft', 'Published', 'Cancelled'}
+COURSE_STATUSES = {'Draft', 'Pending Approval', 'Published', 'Cancelled'}
 COURSE_LEVELS = {'General', 'Fundamental', 'Intermediate', 'Advanced'}
 TUTOR_COURSE_FIELDS = {
     'title', 'slug', 'summary', 'description', 'level', 'category_id',
@@ -445,6 +445,14 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
     return payload
 
 
+def _apply_course_approval_status(payload: dict, role: str) -> dict:
+    if role == 'tutor' and payload.get('status') == 'Published':
+        payload['status'] = 'Pending Approval'
+    elif role == 'admin' and payload.get('status') == 'Pending Approval':
+        payload['status'] = 'Published'
+    return payload
+
+
 def _validate_course_rating(value) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 5:
         raise ApiProblem(400, 'rating must be an integer from 1 to 5.')
@@ -617,6 +625,7 @@ def courses(request):
     role = str(profile.get('role', '')).strip().lower()
     allowed_fields = ADMIN_COURSE_FIELDS if role == 'admin' else TUTOR_COURSE_FIELDS
     payload = _validate_course_fields(_json_body(request), allowed_fields)
+    payload = _apply_course_approval_status(payload, role)
     for required in ('title', 'slug', 'summary', 'description', 'level'):
         if not isinstance(payload.get(required), str) or not payload[required].strip():
             raise ApiProblem(400, f'{required} is required and must be a non-empty string.')
@@ -665,6 +674,7 @@ def course_detail(request, course_id: str):
     role = str(profile.get('role', '')).strip().lower()
     allowed_fields = ADMIN_COURSE_FIELDS if role == 'admin' else TUTOR_COURSE_FIELDS
     payload = _validate_course_fields(_json_body(request), allowed_fields)
+    payload = _apply_course_approval_status(payload, role)
     if not payload:
         raise ApiProblem(400, 'Provide at least one course field to update.')
     if 'weekly_plan' in payload:

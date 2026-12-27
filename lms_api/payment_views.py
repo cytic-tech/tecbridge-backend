@@ -61,14 +61,21 @@ def _makypay_request(
     form_data: dict | None = None,
     allow_not_found: bool = False,
 ) -> dict:
-    response = httpx.request(
-        method,
-        _makypay_url(path),
-        auth=_makypay_auth(),
-        json=json_body,
-        data=form_data,
-        timeout=20,
-    )
+    try:
+        response = httpx.request(
+            method,
+            _makypay_url(path),
+            auth=_makypay_auth(),
+            json=json_body,
+            data=form_data,
+            timeout=20,
+        )
+    except httpx.TransportError as error:
+        logger.exception('MakyPay transport request failed for %s.', path)
+        raise MakyPayError(
+            'MakyPay could not be reached.',
+            confirmed_failure=False,
+        ) from error
     if response.status_code == 404 and allow_not_found:
         raise MakyPayNotFound(
             'MakyPay transaction was not found.',
@@ -95,12 +102,19 @@ def _makypay_request(
 
 
 def _makypay_delete(path: str) -> None:
-    response = httpx.request(
-        'DELETE',
-        _makypay_url(path),
-        auth=_makypay_auth(),
-        timeout=20,
-    )
+    try:
+        response = httpx.request(
+            'DELETE',
+            _makypay_url(path),
+            auth=_makypay_auth(),
+            timeout=20,
+        )
+    except httpx.TransportError as error:
+        logger.exception('MakyPay cleanup transport request failed for %s.', path)
+        raise MakyPayError(
+            'MakyPay could not remove the previous payout destination.',
+            confirmed_failure=False,
+        ) from error
     if response.status_code < 200 or response.status_code >= 300:
         logger.warning('MakyPay cleanup request failed with HTTP %s.', response.status_code)
         raise MakyPayError(

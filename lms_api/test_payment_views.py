@@ -3,13 +3,33 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import httpx
 from django.test import RequestFactory, TestCase
 
-from .payment_views import _split_rule_for_order, _uganda_phone, makypay_payment
+from .payment_views import (
+    MakyPayError,
+    _makypay_request,
+    _split_rule_for_order,
+    _uganda_phone,
+    makypay_payment,
+)
 from .views import ApiProblem
 
 
 class PaymentViewTests(TestCase):
+    @patch.dict('os.environ', {
+        'MAKYPAY_API_KEY': 'test-api-key',
+        'MAKYPAY_API_SECRET': 'test-api-secret',
+    })
+    @patch('lms_api.payment_views.httpx.request')
+    def test_makypay_transport_failure_is_converted_to_payment_error(self, request):
+        request.side_effect = httpx.ConnectError('unreachable')
+
+        with self.assertRaises(MakyPayError) as error:
+            _makypay_request('POST', '/collections/collect-money')
+
+        self.assertFalse(error.exception.confirmed_failure)
+
     @patch.dict('os.environ', {
         'MAKYPAY_API_KEY': 'test-api-key',
         'MAKYPAY_API_SECRET': 'test-api-secret',

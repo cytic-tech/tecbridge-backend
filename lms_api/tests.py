@@ -1,6 +1,6 @@
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 from uuid import uuid4
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -1873,6 +1873,99 @@ class LmsApiTests(TestCase):
         record = client.table.return_value.insert.call_args.args[0]
         self.assertEqual(record['instructor_id'], admin_id)
         self.assertEqual(record['status'], 'Draft')
+
+    @patch('lms_api.views._authenticated_user')
+    def test_tutor_publish_request_enters_admin_approval_queue(self, authenticated_user):
+        tutor_id = str(uuid4())
+        created_course = {
+            'id': str(uuid4()),
+            'title': 'Intro',
+            'status': 'Pending Approval',
+        }
+        client = MagicMock()
+        client.table.return_value.insert.return_value.execute.return_value.data = [
+            created_course,
+        ]
+        authenticated_user.return_value = (client, {'id': tutor_id, 'role': 'Tutor'})
+
+        response = self.client.post(
+            '/api/courses/',
+            data={
+                'title': 'Intro',
+                'slug': 'intro',
+                'summary': 'Introduction',
+                'description': 'A course introduction.',
+                'level': 'General',
+                'status': 'Published',
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        record = client.table.return_value.insert.call_args.args[0]
+        self.assertEqual(record['status'], 'Pending Approval')
+        self.assertEqual(response.json()['course']['status'], 'Pending Approval')
+
+    @patch('lms_api.views._authenticated_user')
+    def test_admin_can_create_a_published_course_without_pending_approval(
+        self,
+        authenticated_user,
+    ):
+        admin_id = str(uuid4())
+        created_course = {
+            'id': str(uuid4()),
+            'title': 'Intro',
+            'status': 'Published',
+        }
+        client = MagicMock()
+        client.table.return_value.insert.return_value.execute.return_value.data = [
+            created_course,
+        ]
+        authenticated_user.return_value = (client, {'id': admin_id, 'role': 'Admin'})
+
+        response = self.client.post(
+            '/api/courses/',
+            data={
+                'title': 'Intro',
+                'slug': 'intro',
+                'summary': 'Introduction',
+                'description': 'A course introduction.',
+                'level': 'General',
+                'status': 'Published',
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        record = client.table.return_value.insert.call_args.args[0]
+        self.assertEqual(record['status'], 'Published')
+        self.assertEqual(response.json()['course']['status'], 'Published')
+
+    @patch('lms_api.views._authenticated_user')
+    def test_tutor_republishing_course_requests_admin_approval(self, authenticated_user):
+        course_id = str(uuid4())
+        pending_course = {'id': course_id, 'status': 'Pending Approval'}
+        client = MagicMock()
+        client.table.return_value.update.return_value.eq.return_value.select.return_value.execute.return_value.data = [
+            pending_course,
+        ]
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
+
+        response = self.client.patch(
+            f'/api/courses/{course_id}/',
+            data={'status': 'Published'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            client.table.return_value.update.call_args.args[0],
+            {'status': 'Pending Approval', 'updated_at': ANY},
+        )
+        self.assertEqual(response.json()['course']['status'], 'Pending Approval')
 
     @patch('lms_api.views.get_supabase_client')
     def test_admin_course_list_includes_drafts(self, get_client):
