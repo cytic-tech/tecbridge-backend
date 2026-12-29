@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 MAKYPAY_BASE_URL = 'https://wire-api.makylegacy.com/api/v1'
 PAYMENT_HISTORY_FIELDS = (
-    'reference,status,provider,method,amount,currency,course_title,course_slug,created_at'
+    'reference,status,provider,method,amount,currency,course_title,course_slug,purpose,created_at'
 )
 
 
@@ -136,10 +136,10 @@ def _makypay_data(payload: dict) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _payment_order(client, course_id: str, method: str) -> dict:
+def _payment_order(client, course_id: str, method: str, purpose: str) -> dict:
     response = client.rpc(
         'create_lms_payment_order',
-        {'p_course_id': course_id, 'p_method': method},
+        {'p_course_id': course_id, 'p_method': method, 'p_purpose': purpose},
     ).execute()
     return _rpc_object(response.data, 'The payment order could not be created.')
 
@@ -263,10 +263,16 @@ def makypay_payment(request: HttpRequest):
     client, profile = _authenticated_user(request)
     _require_role(profile, 'student', 'tutor', 'admin')
     payload = _json_body(request)
-    if set(payload) - {'course_id', 'method', 'phone_number', 'email'}:
-        raise ApiProblem(400, 'Only course_id, method, phone_number, and email are accepted.')
+    if set(payload) - {'course_id', 'method', 'phone_number', 'email', 'purpose'}:
+        raise ApiProblem(
+            400,
+            'Only course_id, method, phone_number, email, and purpose are accepted.',
+        )
 
     course_id = _uuid(payload.get('course_id'), 'course_id')
+    purpose = payload.get('purpose', 'course')
+    if purpose not in {'course', 'certificate'}:
+        raise ApiProblem(400, 'purpose must be course or certificate.')
     method = payload.get('method')
     if method not in {'mobile_money', 'card'}:
         raise ApiProblem(400, 'method must be mobile_money or card.')
@@ -275,6 +281,8 @@ def makypay_payment(request: HttpRequest):
         if method == 'mobile_money'
         else {'course_id', 'method', 'email'}
     )
+    if 'purpose' in payload:
+        expected_fields.add('purpose')
     if set(payload) != expected_fields:
         raise ApiProblem(400, 'Provide only the fields required for the selected payment method.')
 
@@ -323,7 +331,7 @@ def makypay_payment(request: HttpRequest):
         raise ApiProblem(503, 'The TechBridge MakyPay merchant account is not configured.')
     if commission_percent < 100 and not checkout_config.get('destination_id'):
         raise ApiProblem(409, 'The course tutor has not configured a MakyPay payout destination.')
-    order = _payment_order(client, course_id, method)
+    order = _payment_order(client, course_id, method, purpose)
     reference = str(order['reference'])
     amount = order.get('amount')
     if not isinstance(amount, int) or isinstance(amount, bool):
@@ -431,7 +439,7 @@ def payment_status(request: HttpRequest, reference: str):
     response = (
         client.table('lms_course_payments')
         .select(
-            'reference,status,provider,method,amount,currency,course_title,course_slug,'
+            'reference,status,provider,method,amount,currency,course_title,course_slug,purpose,'
             'created_at,completed_at'
         )
         .eq('reference', payment_reference)
@@ -475,7 +483,7 @@ def payment_status(request: HttpRequest, reference: str):
                     client.table('lms_course_payments')
                     .select(
                         'reference,status,provider,method,amount,currency,course_title,'
-                        'course_slug,created_at,completed_at'
+                        'course_slug,purpose,created_at,completed_at'
                     )
                     .eq('reference', payment_reference)
                     .eq('user_id', profile['id'])

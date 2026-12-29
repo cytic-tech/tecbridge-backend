@@ -145,7 +145,7 @@ if (!response.ok) throw new Error(body.error ?? 'API request failed');
 
 #### API scope and browser integration limits
 
-- `GET /me/` is the profile read route; `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is an Admin-only directory with role filtering, bounded search, and pagination. Admin signup requests are listed at `GET /admin/signup-requests/` and approved through `POST /admin/signup-requests/{user_id}/approve/`. Admins can also change another user's role with `PATCH /admin/users/{user_id}/role/`; database checks prevent self-demotion and demotion of the last Admin. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`; Admin signup requests stay `Student` until approved.
+- `GET /me/` reads the caller's profile. Tutors update their public name, biography, expertise, and credentials through `PATCH /me/tutor-profile/`; CV uploads remain private and are available only to the Tutor and Admins. `POST /uploads/profile-image/` updates only the caller's avatar. `GET /admin/users/` is an Admin-only directory with role filtering, bounded search, and pagination. Admin signup requests are listed at `GET /admin/signup-requests/` and approved through `POST /admin/signup-requests/{user_id}/approve/`. Admins can also change another user's role with `PATCH /admin/users/{user_id}/role/`; database checks prevent self-demotion and demotion of the last Admin. New Auth accounts become `Student` by default; Tutor app signups become `Tutor`; Admin signup requests stay `Student` until approved.
 - There is no Django signup, login, logout, confirmation, or password-reset endpoint. Use Supabase Auth directly.
 - `POST /uploads/profile-image/` stores the caller's image in `Profile_Images` and updates their own avatar. Course staff upload lesson/note files to `Resources`; private resource URLs are issued to enrolled students, course staff, and Tutors learning from published courses.
 - Browser requests from other origins are restricted to `CORS_ALLOWED_ORIGINS`, a comma-separated list of exact frontend origins including the scheme and no trailing slash. Configure the deployed Landing, Student, Tutor, and Admin origins in the hosting environment. Django Admin cookie requests may also require `CSRF_TRUSTED_ORIGINS`. Supabase Auth requests go directly to Supabase and are separate from Django CORS.
@@ -276,6 +276,8 @@ Creates a course. The authenticated profile must have the `Tutor` or `Admin` rol
 | `thumbnail_url` | string or `null` | Optional public image URL; maximum 2048 characters. Tutors can upload one after creating the course. |
 | `certificate` | boolean | Optional; enables automatic certificate issuance after every course lesson is completed; defaults to `false` |
 | `certificate_template` | string | Optional; must be `techbridge-achievement`. TechBridge has one fixed certificate design. |
+| `certificate_price` | integer | Optional; `0` or UGX 500–10,000,000. For free courses, a positive value is the certificate download fee; paid courses include the certificate in the course price. |
+| `language` | string | Optional; language of instruction, defaults to `English`; up to 100 characters. |
 | `timeframe_days` | integer | Optional; 1–3650 days, defaults to 30. Unfinished learners get one additional period of equal length. |
 | `weekly_plan` | array | Optional weekly plan; each item contains sequential `week_number`, non-empty `title` and `focus`, and `tasks` (each task has a unique UUID `id` and non-empty `title`). A task may also include `module_id`, or both `module_id` and `lesson_id`; references must belong to this course and the lesson must belong to the selected module. Set curriculum links using `PATCH` after creating the course and curriculum. |
 | `instructor_id` | UUID | Admin only; defaults to the admin's profile ID |
@@ -360,9 +362,9 @@ Returns the instructor for a published course. The public response includes only
 
 **Success `200`:** `{"instructor": {"id": "...", "first_name": "...", "second_name": "...", "avatar": "...", "country": "...", "socials": {}, "bio": "..."}}`.
 
-### `PATCH /courses/{course_id}/`
+### `PATCH, DELETE /courses/{course_id}/`
 
-Updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`. Set `certificate` and `certificate_template` per course; when enabled, the database issues a certificate automatically once the learner completes every lesson.
+PATCH updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`. Set `certificate` and `certificate_template` per course; when enabled, the database issues a certificate automatically once the learner completes every lesson.
 
 **Authentication:** tutor or admin.
 
@@ -377,6 +379,23 @@ Updates an existing course. Tutors can update only courses assigned to them; adm
 
 **Success `200`:** `{"course": { ...updated course fields... }}`.
 
+DELETE removes an empty course. The assigned Tutor or an Admin can delete it only
+when it has no enrollments, payment records, certificates, or review history;
+the database checks this atomically and rejects deletion with `409` if history
+exists.
+
+**Authentication:** assigned tutor or admin.
+
+**Success `200`:** `{"deleted": true, "course_id": "..."}`.
+
+### `GET, POST /courses/{course_id}/reviews/`
+
+Returns course-review history or records a workflow action. The assigned Tutor can submit their course with `{"action":"submit"}`. Admins can approve with all five rubric keys set to `true`, or request changes with non-empty feedback (up to 3000 characters). Approval publishes the course; requesting changes returns it to Draft. Tutors can read their own course history; Admins can read and review any course.
+
+**Authentication:** Tutor or Admin.
+
+**Success `200`:** GET returns `{"results":[...]}`; POST returns `{"course":{...},"review":{...}}`.
+
 ### `POST /courses/{course_id}/thumbnail/`
 
 Uploads a JPG/JPEG, PNG, or WebP thumbnail (maximum 5 MB) for an existing course. The course's assigned tutor or an Admin may upload it. The image is stored in the public `Course_Thumbnails` bucket, and the course's `thumbnail_url` is updated.
@@ -389,7 +408,7 @@ Uploads a JPG/JPEG, PNG, or WebP thumbnail (maximum 5 MB) for an existing course
 
 ### `GET /me/`
 
-Returns the caller's own profile. The response includes `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, and `bio`; `admin_signup_status` is also included and is `pending` while an Admin signup awaits approval. It does not expose a password hash or date of birth.
+Returns the caller's own profile. The response includes `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, `bio`, `area_of_expertise`, `academic_credentials`, and `cv_url`; `admin_signup_status` is also included and is `pending` while an Admin signup awaits approval. It does not expose a password hash or date of birth.
 
 **Authentication:** any authenticated profile.
 
@@ -413,6 +432,20 @@ Returns the caller's own profile. The response includes `id`, `first_name`, `sec
 }
 ```
 
+### `PATCH /me/tutor-profile/`
+
+Updates the signed-in Tutor's own profile. Supported fields are `first_name`, `second_name`, `bio`, `area_of_expertise`, `academic_credentials`, and `cv_url`; send one or more strings. Tutor CV PDFs are stored in the private `Tutor_CVs` bucket (maximum 10 MB) and are not exposed through public course profiles. Student-visible public course profiles exclude email and phone.
+
+**Authentication:** Tutor.
+
+**Success `200`:** `{"profile": { ...updated public profile fields... }}`.
+
+### `GET, POST, DELETE /me/tutor-cv/`
+
+Tutors manage their own private CV. GET returns a short-lived `download_url` when a CV exists; POST accepts a PDF upload up to 10 MB; DELETE removes the CV reference and stored object. Admins may use GET with a `tutor_id` query parameter to receive temporary access to a tutor CV. Public course and instructor responses do not include CV references.
+
+**Authentication:** Tutor; Admin for GET only.
+
 ### `GET /enrollments/`
 
 Lists enrollments newest first. Students see their own enrollments; tutors see
@@ -428,6 +461,9 @@ they unlock, and tasks from locked weeks cannot be updated. Active unfinished
 enrollments follow changes to the course timeframe; completed and expired
 attempts retain their saved deadlines. An active enrollment with an empty plan
 snapshot is populated when the course plan is available.
+Completed enrollments include `completion_timing` (`early`, `on_time`, or `late`)
+and `completion_duration_days`, measured against `starts_at + timeframe_days`.
+Timing is reported separately and does not change numeric assessment scores.
 
 **Authentication:** student, tutor, or admin.
 
@@ -461,12 +497,14 @@ No other request fields are accepted.
 
 ### `POST /payments/makypay/`
 
-Creates a MakyPay collection for a published paid course and splits the course
-price between TechBridge and the tutor using the commission rate captured when
+creates a MakyPay collection for a published course payment and splits the
+amount between TechBridge and the tutor using the commission rate captured when
 the order is created. The MakyPay collection fee is charged on top to the
-customer. A successful card request returns a MakyPay `redirect_url`; mobile
-money returns a payment reference for status checks. Only server-verified
-completed transactions create enrollment.
+customer. An optional `purpose` is `course` (default) or `certificate`. Course
+payments grant enrollment after server verification; certificate payments are
+available only after completion of a free certificate course. A paid course
+purchase includes its certificate. A successful card request returns a MakyPay
+`redirect_url`; mobile money returns a payment reference for status checks.
 
 **Authentication:** Student, Tutor, or Admin who may learn from the course.
 
@@ -480,7 +518,11 @@ completed transactions create enrollment.
 }
 ```
 
-**Request (card):** `course_id`, `"method": "card"`, and the payer `email`.
+Add `"purpose": "certificate"` for certificate checkout; omit it or send
+`"purpose": "course"` to pay for enrollment. Certificate checkout is only valid
+for an issued certificate on a completed free course with a tutor-set fee.
+**Request (card):** `course_id`, `"method": "card"`, and the payer `email`;
+the optional `purpose` applies to either payment type.
 Card payments are limited by MakyPay to UGX 100,000 per payment unless the
 provider has approved a higher limit. The current API enforces the documented
 default limit. MakyPay currently accepts course prices in UGX 500–10,000,000.
@@ -622,7 +664,7 @@ Invoke-RestMethod -Method Post `
   -Body $body
 ```
 
-For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Apply `20261225020000_single_techbridge_certificate.sql` to enforce the fixed certificate design and configure certificate branding.
+For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Tutor submissions enter `Pending Approval`; only an Admin review decision can publish them. Course language defaults to English. Apply the relevant unapplied migrations, including `20261229010000_course_language_tutor_profiles.sql` and `20261229040000_course_review_lifecycle.sql`.
 
 ### Certificate branding
 
@@ -640,7 +682,9 @@ The routes below use bearer authentication unless marked public. Tutors can muta
 | --- | --- | --- |
 | `/categories/` | GET, POST | Public category list; Admin creates categories. |
 | `/categories/{category_id}/` | PATCH, DELETE | Admin only. |
+| `/courses/{course_id}/` | GET, PATCH, DELETE | Read/update a course; assigned Tutor or Admin deletes only courses without enrollment, payment, certificate, or review history. |
 | `/courses/{course_id}/modules/` | GET, POST | Read for public published courses or enrolled students; course staff create modules. |
+| `/courses/{course_id}/reviews/` | GET, POST | Course owner and Admin read history; Tutors submit; Admins approve with the rubric or request changes. |
 | `/courses/{course_id}/instructor/` | GET | Public instructor display information for a published course; excludes email and phone. |
 | `/courses/{course_id}/rating/` | GET, POST | Get rating summary and submit/update a 1–5 star rating as an enrolled student. |
 | `/courses/{course_id}/thumbnail/` | POST | Assigned tutor or Admin uploads a public course thumbnail. |
@@ -659,7 +703,7 @@ The routes below use bearer authentication unless marked public. Tutors can muta
 | `/quizzes/{quiz_id}/attempts/start/` | POST | Enrolled learners create a server-timed attempt session. |
 | `/quizzes/{quiz_id}/attempts/` | GET, POST | Enrolled learners submit answers and view their own attempts; course staff view course attempts. |
 
-Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text`, `Pdf`, or `PPT`), with optional `notes`, `content_url`, and non-negative `xp_value`. Tutors place quizzes on a course lesson; each quiz has a title, objectives, a 1–240 minute limit, and XP value. Quiz questions require `question` and positive `question_no`; set options with `{"answers":["A","B"],"correct_answer":"A"}`. Enrolled learners start through `/quizzes/{quiz_id}/attempts/start/`, then submit `{"attempt_session_id":"SESSION_UUID","answers":{"QUESTION_UUID":"A"}}`. The server enforces the recorded duration, grades immediately, and marks a score of at least **50%** as passed; clients cannot choose the pass mark or access correct answers. A passed quiz awards its configured XP once per learner and quiz. Lesson XP is granted once on first completion.
+Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text`, `Pdf`, `PPT`, or `Word`), with optional `notes`, `content_url`, and non-negative `xp_value`. Tutors may upload existing PPT/PPTX and DOC/DOCX files in the course builder. Tutors place quizzes on a course lesson; each quiz has a title, objectives, a 1–240 minute limit, and XP value. Quiz questions require `question` and positive `question_no`; set options with `{"answers":["A","B"],"correct_answer":"A"}`. Enrolled learners start through `/quizzes/{quiz_id}/attempts/start/`, then submit `{"attempt_session_id":"SESSION_UUID","answers":{"QUESTION_UUID":"A"}}`. The server enforces the recorded duration, grades immediately, and marks a score of at least **50%** as passed; clients cannot choose the pass mark or access correct answers. Learners must pass lesson quizzes before the lesson can be completed; course completion and certificate issuance also require all assignments to meet their configured pass marks. A passed quiz awards its configured XP once per learner and quiz. Lesson XP is granted once on first completion.
 
 ## 8. Assignments, community, and certificates
 
@@ -678,6 +722,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/lessons/{lesson_id}/comments/` | GET, POST | Course participants read; enrolled learners comment. |
 | `/comments/{comment_id}/` | PATCH, DELETE | Comment author or course staff can edit/delete. |
 | `/certificates/` | GET, POST | Students list their own; staff list and manually issue certificates. |
+| `/certificates/{certificate_id}/download-access/` | GET | Student verifies own certificate access; free courses require completed certificate payment, paid courses include access. |
 | `/xp/` | GET | Student, Tutor, or Admin's own paginated XP events and exact all-time total. |
 | `/xp/settings/` | GET, PUT | Admin reads and updates XP rewards for lesson completion, course completion, forum posts, and lesson comments. |
 | `/analytics/student/classmates/` | GET | Student sees class members and a course leaderboard for courses they share. |
@@ -690,6 +735,8 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/admin/audit-logs/` | GET | Admin-only paginated audit history for role, course, grading, certificate, and XP-policy changes. |
 | `/admin/users/{user_id}/role/` | PATCH | Admin-only role change for another user; self-demotion and removal of the last Admin are blocked. |
 | `/uploads/profile-image/` | POST | Authenticated users upload their own public profile image. |
+| `/me/tutor-profile/` | PATCH | Tutor updates own public name, biography, expertise, credentials, or private CV reference. |
+| `/me/tutor-cv/` | GET, POST, DELETE | Tutor manages private CV; Admins can request a temporary download URL for a tutor CV. |
 
 Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts a `score`; XP is taken from the Admin-configured assignment-review policy and recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
 
@@ -706,7 +753,8 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `PATCH /categories/{id}/` (Admin) | One or more of `name`, `slug`, `description`, `parent_id` | `category`; `DELETE` returns `deleted` |
 | `POST /uploads/profile-image/` | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | `avatar` public URL and `path`; updates the caller's profile |
 | `GET /courses/{id}/modules/` | None | `results[]`: `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at` |
-| `GET /courses/{id}/instructor/` | None; published course only | `instructor`: `id`, `first_name`, `second_name`, `avatar`, `country`, `socials` |
+| `GET /courses/{id}/reviews/` | Tutor owner or Admin | `results[]`: `id`, `course_id`, `reviewer_id`, `action`, `rubric`, `feedback`, `created_at` |
+| `GET /courses/{id}/instructor/` | None; published course only | `instructor`: `id`, `first_name`, `second_name`, `full_name`, `avatar`, `country`, `socials`, `bio`, `area_of_expertise`, `academic_credentials`; private CV references are excluded |
 | `POST /courses/{id}/modules/` (course staff) | `title` non-empty, `position` integer >= 0; `description` optional (defaults to empty string) | `module` with the module fields above |
 | `POST /courses/{id}/thumbnail/` (course staff) | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | Updated `course`, including `thumbnail_url` |
 | `GET /modules/{id}/lessons/` | None | `results[]`: `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value` |
@@ -761,10 +809,11 @@ The endpoint limits are intentional: course list 50; modules 100; lessons 200; q
 
 | Read | Response fields |
 | --- | --- |
-| `GET /courses/`, `GET /courses/{id}/` | `id`, `title`, `slug`, `summary`, `description`, `level`, `instructor_id`, `status`, `category_id`, `price`, `currency`, `outcomes`, `requirements`, `thumbnail_url`, `created_at`, `updated_at`; list wrapper is `results`, detail wrapper is `course` |
-| `GET /courses/{id}/instructor/` | `instructor`: `id`, `first_name`, `second_name`, `avatar`, `country`, `socials`, `bio`; email and phone are excluded |
-| `GET /me/` | `profile`: `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, `bio` |
-| `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `status`, `starts_at`, `attempt_number`, `weekly_plan` (released weeks), `weekly_plan_total_weeks`, `completed_task_ids`, `original_deadline_at`, `expires_at` |
+| `GET /courses/`, `GET /courses/{id}/` | `id`, `title`, `slug`, `summary`, `description`, `level`, `instructor_id`, `status`, `category_id`, `price`, `certificate_price`, `currency`, `language`, `outcomes`, `requirements`, `thumbnail_url`, `created_at`, `updated_at`; list wrapper is `results`, detail wrapper is `course`; published list entries also include a safe tutor display name |
+| `GET /courses/{id}/instructor/` | `instructor`: `id`, `first_name`, `second_name`, `full_name`, `avatar`, `country`, `socials`, `bio`, `area_of_expertise`, `academic_credentials`; private CV references are excluded |
+| `GET /me/` | `profile`: `id`, `first_name`, `second_name`, `email`, `phone`, `country`, `socials`, `role`, `avatar`, `bio`, `area_of_expertise`, `academic_credentials`, `cv_url` |
+| `PATCH /me/tutor-profile/` | Tutor-only; updates own name, biography, areas of expertise, academic credentials, or HTTPS CV URL. |
+| `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `status`, `starts_at`, `attempt_number`, `weekly_plan` (released weeks), `weekly_plan_total_weeks`, `completed_task_ids`, `original_deadline_at`, `expires_at`, `completion_timing`, `completion_duration_days` |
 | `GET /modules/{id}/`, module list | `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`; detail wrapper is `module` |
 | `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`; detail wrapper is `lesson` |
 | `GET /quizzes/{id}/`, quiz list | `id`, `title`, `objectives`, `lesson_id`, `xp_value`, `duration_minutes`, `created_at`, `updated_at`; detail wrapper is `quiz` |
@@ -773,7 +822,7 @@ The endpoint limits are intentional: course list 50; modules 100; lessons 200; q
 | `GET /forums/{id}/discussions/`, discussion detail | `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by`; list wrapper is `results`, detail wrapper is `discussion` |
 | `GET /discussions/{id}/posts/` | `results[]`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |
 | `GET /lessons/{id}/comments/` | `results[]`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
-| `GET /certificates/` | `results[]`: `id`, `course_id`, `user_id`, `issued_at`; students receive their own, course staff receive certificates visible under their RLS access |
+| `GET /certificates/` | `results[]`: `id`, `course_id`, `user_id`, `issued_at`, `course_price`, `certificate_price`, `certificate_paid`; students receive their own, course staff receive certificates visible under their RLS access |
 | `GET /admin/users/` | Admin-only paginated profiles: `id`, names, email, role, avatar, bio, `created_at` |
 | `GET /admin/certificates/` | Admin-only paginated certificate records with learner/course display names; the certificate UUID is the verification ID |
 

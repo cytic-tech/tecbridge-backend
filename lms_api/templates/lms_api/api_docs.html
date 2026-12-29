@@ -277,10 +277,12 @@ if (signedOut.error) throw signedOut.error;</code></pre>
                 <tr><td><code>slug</code></td><td>string</td><td>Required, unique.</td></tr>
                 <tr><td><code>summary</code></td><td>string</td><td>Required, non-empty.</td></tr>
                 <tr><td><code>description</code></td><td>string</td><td>Required, non-empty.</td></tr>
+                <tr><td><code>language</code></td><td>string</td><td>Optional language of instruction; defaults to <code>English</code>.</td></tr>
                 <tr><td><code>level</code></td><td>string</td><td><code>General</code>, <code>Fundamental</code>, <code>Intermediate</code>, or <code>Advanced</code>.</td></tr>
                 <tr><td><code>status</code></td><td>string</td><td>Optional; <code>Draft</code> by default. Values: Draft, Published, Cancelled.</td></tr>
                 <tr><td><code>category_id</code></td><td>UUID or null</td><td>Optional; must reference an existing category.</td></tr>
                 <tr><td><code>price</code></td><td>integer</td><td>Optional, non-negative; defaults to 0.</td></tr>
+                <tr><td><code>certificate_price</code></td><td>integer</td><td>Optional; 0 or UGX 500–10,000,000. Free courses may charge this tutor-set certificate fee; paid courses include certificates.</td></tr>
                 <tr><td><code>currency</code></td><td>string or null</td><td>Optional.</td></tr>
                 <tr><td><code>thumbnail_url</code></td><td>string or null</td><td>Optional public thumbnail URL; tutors can upload one after creating the course.</td></tr>
                 <tr><td><code>timeframe_days</code></td><td>integer</td><td>Optional; 1–3650 days, defaults to 30. Unfinished learners get one equal-length extension.</td></tr>
@@ -341,6 +343,18 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         </article>
 
         <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-delete">DELETE</span><code>/api/courses/{course_id}/</code><span class="auth-badge auth-required">Assigned Tutor or Admin</span></div>
+          <p>Deletes an empty course only. The database atomically rejects deletion when enrollment, payment, certificate, or review history exists so learner and audit records are retained.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"deleted": true, "course_id": "..."}</code>; history conflicts return <code>409</code>.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><span class="method method-post">POST</span><code>/api/courses/{course_id}/reviews/</code><span class="auth-badge auth-required">Course Tutor or Admin</span></div>
+          <p>GET returns the course's review history. The assigned Tutor submits with <code>{"action":"submit"}</code>. Admins approve with all rubric criteria set to <code>true</code>, or request changes with non-empty feedback up to 3000 characters. Approval publishes the course; requesting changes returns it to Draft.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"results":[...]}</code> for GET and <code>{"course":{...},"review":{...}}</code> for POST.</p>
+        </article>
+
+        <article class="endpoint endpoint-card">
           <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/courses/{course_id}/thumbnail/</code><span class="auth-badge auth-required">Assigned Tutor or Admin</span></div>
           <p>Uploads a JPG/JPEG, PNG, or WebP image up to 5 MB to the public <code>Course_Thumbnails</code> bucket and updates the course's <code>thumbnail_url</code>.</p>
           <p>Send <code>multipart/form-data</code> with the image in the <code>file</code> field.</p>
@@ -358,7 +372,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         </div>
         <article class="endpoint endpoint-card">
           <div class="endpoint-title"><span class="method method-get">GET</span><code>/api/me/</code><span class="auth-badge auth-required">Authenticated</span></div>
-          <p>Returns the caller's own profile fields: <code>id</code>, <code>first_name</code>, <code>second_name</code>, <code>email</code>, <code>phone</code>, <code>country</code>, <code>socials</code>, <code>role</code>, <code>avatar</code>, and <code>bio</code>. Password hash and date of birth are not returned.</p>
+          <p>Returns the caller's own profile fields, including <code>area_of_expertise</code>, <code>academic_credentials</code>, and <code>cv_url</code> for tutors. Password hash and date of birth are not returned.</p>
           <div class="code-block">
             <div class="code-title">200 · RESPONSE</div>
             <pre><code>{
@@ -376,6 +390,23 @@ if (signedOut.error) throw signedOut.error;</code></pre>
   }
 }</code></pre>
           </div>
+        </article>
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-patch">PATCH</span><code>/api/me/tutor-profile/</code><span class="auth-badge auth-required">Tutor</span></div>
+          <p>Updates the signed-in tutor's public profile. Supported fields are <code>first_name</code>, <code>second_name</code>, <code>bio</code>, <code>area_of_expertise</code>, <code>academic_credentials</code>, and a private <code>cv_url</code> storage reference. Use the dedicated CV endpoint to upload, view, or remove a document; CVs are not public.</p>
+          <div class="code-block">
+            <div class="code-title">REQUEST · APPLICATION/JSON</div>
+            <pre><code>{
+  "area_of_expertise": "Data science and applied statistics",
+  "academic_credentials": "MSc, Example University",
+  "cv_url": "owner-id/opaque-file.pdf"
+}</code></pre>
+          </div>
+        </article>
+        <article class="endpoint endpoint-card">
+          <div class="endpoint-title"><span class="method method-get">GET</span><span class="method method-post">POST</span><span class="method method-delete">DELETE</span><code>/api/me/tutor-cv/</code><span class="auth-badge auth-required">Tutor; Admin GET</span></div>
+          <p>Tutors upload a private PDF (maximum 10 MB), receive a short-lived download URL for their own CV, or remove it. Admins may pass <code>?tutor_id={id}</code> to GET a short-lived download URL for that tutor. Public course and instructor responses exclude CV references.</p>
+          <p class="response-line"><strong>GET 200</strong> returns <code>{"download_url":"...","expires_in":3600}</code>; POST accepts <code>multipart/form-data</code> with a <code>file</code> field; DELETE removes the CV.</p>
         </article>
       </section>
 
@@ -422,10 +453,10 @@ if (signedOut.error) throw signedOut.error;</code></pre>
           </div>
           <span class="section-number">05A</span>
         </div>
-        <p>Paid course checkout uses MakyPay Mobile Money or card in UGX. The Admin commission defaults to 20% and is calculated from the course price before gateway fees. MakyPay adds its collection fee to the customer charge and applies an automatic split. Enrollment is created only after the Edge Function verifies the transaction directly with MakyPay; sandbox payments do not grant course access.</p>
+        <p>Course and certificate payments use MakyPay Mobile Money or card in UGX. Paid courses include certificates in the course price; free courses may require the tutor-set certificate fee. The Admin commission defaults to 20%, and MakyPay adds its collection fee to the customer charge. Only server-verified transactions are accepted.</p>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/payments/makypay/</code><span class="auth-badge auth-required">Student, Tutor, Admin</span></div>
-          <p>Creates a server-side MakyPay order for a published paid course. Send <code>course_id</code>, <code>method</code> (<code>mobile_money</code> or <code>card</code>), and either <code>phone_number</code> or <code>email</code>. Returns a payment reference; card checkout also returns a secure <code>redirect_url</code>. MakyPay supports UGX 500–10,000,000; card payments use the documented UGX 100,000 default limit.</p>
+          <p>Creates a server-side MakyPay order for a published course. Send <code>course_id</code>, <code>method</code> (<code>mobile_money</code> or <code>card</code>), either <code>phone_number</code> or <code>email</code>, and optional <code>purpose</code> (<code>course</code> by default or <code>certificate</code>). Certificate checkout is only available to a learner with an issued certificate for a completed free course. Returns a payment reference; card checkout also returns a secure <code>redirect_url</code>. MakyPay supports UGX 500–10,000,000; card payments use the documented UGX 100,000 default limit.</p>
           <div class="code-block">
             <div class="code-title">MOBILE MONEY REQUEST</div>
             <pre><code>{
@@ -465,13 +496,15 @@ if (signedOut.error) throw signedOut.error;</code></pre>
             <tbody>
               <tr><td><code>/api/categories/</code><br><code>/api/categories/{id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Public category list; Admin manages categories.</td></tr>
               <tr><td><code>/api/uploads/profile-image/</code></td><td>POST</td><td>Authenticated users upload their own public profile image.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/</code></td><td>GET, PATCH, DELETE</td><td>Assigned Tutors or Admins can delete only courses with no learner, payment, certificate, or review history.</td></tr>
               <tr><td><code>/api/courses/{course_id}/modules/</code><br><code>/api/modules/{module_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course modules; staff create, update, and remove.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/reviews/</code></td><td>GET, POST</td><td>Tutors submit courses; Admins approve using a quality rubric or request changes; review history is retained.</td></tr>
               <tr><td><code>/api/courses/{course_id}/instructor/</code></td><td>GET</td><td>Public instructor display information for a published course; excludes email and phone.</td></tr>
               <tr><td><code>/api/courses/{course_id}/rating/</code></td><td>GET, POST</td><td>Get aggregates and submit/update a 1–5 star rating as an enrolled student.</td></tr>
               <tr><td><code>/api/courses/{course_id}/thumbnail/</code></td><td>POST</td><td>Assigned tutor or Admin uploads the public course thumbnail.</td></tr>
               <tr><td><code>/api/modules/{module_id}/resources/</code><br><code>/api/modules/{module_id}/resources/signed-url/</code></td><td>POST<br>POST</td><td>Course staff upload private resources; enrolled students and course staff request temporary access URLs.</td></tr>
-              <tr><td><code>/api/modules/{module_id}/lessons/</code><br><code>/api/lessons/{lesson_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Lessons support Video, Audio, Text, Pdf, and PPT types, notes, content links, and XP value.</td></tr>
-              <tr><td><code>/api/lessons/{lesson_id}/complete/</code><br><code>/api/lesson-progress/</code></td><td>POST<br>GET</td><td>Students, Tutors, and Admins mark lessons complete and read their own progress; optional <code>course_id</code> scopes progress to one course. Repeated completion does not duplicate XP.</td></tr>
+              <tr><td><code>/api/modules/{module_id}/lessons/</code><br><code>/api/lessons/{lesson_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Lessons support Video, Audio, Text, Pdf, PPT, and Word types, notes, content links, and XP value.</td></tr>
+              <tr><td><code>/api/lessons/{lesson_id}/complete/</code><br><code>/api/lesson-progress/</code></td><td>POST<br>GET</td><td>Students must pass each lesson quiz before completion; course completion also requires passing every assignment. Repeated completion does not duplicate XP.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/quizzes/</code><br><code>/api/quizzes/{quiz_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course staff author quizzes; enrolled learners read them.</td></tr>
               <tr><td><code>/api/quizzes/{quiz_id}/questions/</code><br><code>/api/questions/{question_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Question reads omit correct answers for students. Staff manage the questions.</td></tr>
               <tr><td><code>/api/questions/{question_id}/options/</code></td><td>PUT</td><td>Staff set answer choices and the correct answer. The answer key is not directly selectable by client keys.</td></tr>
@@ -482,6 +515,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/discussions/{discussion_id}/posts/</code><br><code>/api/posts/{post_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Participants post and reply; authors or course staff can edit and delete.</td></tr>
               <tr><td><code>/api/lessons/{lesson_id}/comments/</code><br><code>/api/comments/{comment_id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Enrolled students comment on lessons; authors or course staff can moderate.</td></tr>
               <tr><td><code>/api/certificates/</code></td><td>GET, POST</td><td>Students list their own. Courses offering certificates automatically issue one after every lesson is complete; Tutors/Admins can also issue certificates for completed courses.</td></tr>
+              <tr><td><code>/api/certificates/{certificate_id}/download-access/</code></td><td>GET</td><td>Student verifies access to their own certificate; free course certificates require completed payment, while paid course certificates are included.</td></tr>
               <tr><td><code>/api/certificates/{certificate_id}/verify/</code><br><code>/api/certificates/{certificate_id}/qr/</code></td><td>GET<br>GET</td><td>Publicly verify an issued certificate or retrieve its SVG QR code. Verification returns the recipient name, course title, issue time, and validity.</td></tr>
               <tr><td><code>/api/admin/certificates/</code></td><td>GET</td><td>Admin-only paginated certificate directory and UUID verification; revocation is not supported by the current schema.</td></tr>
               <tr><td><code>/api/admin/users/</code><br><code>/api/admin/users/{user_id}/role/</code></td><td>GET<br>PATCH</td><td>Admin-only profile directory; Admins can update another user's role. Self-demotion and demotion of the last Admin are blocked.</td></tr>
@@ -566,16 +600,16 @@ if (signedOut.error) throw signedOut.error;</code></pre>
         </div>
         <p class="note"><strong>Course certificates:</strong> Course create/update accepts <code>certificate</code> and the fixed <code>techbridge-achievement</code> certificate template. Admins configure the logo, slogan, signature, and signatory through the certificate branding endpoints. Enabled courses issue certificates automatically after learners complete every lesson. All issued certificates include a QR code that publicly verifies the recorded recipient, course, and issue time.</p>
         <p class="note"><strong>Update fields:</strong> Module: <code>title, description, position</code>; lesson: <code>title, position, type, notes, content_url, xp_value</code>; quiz: <code>objectives, xp_value</code>; question: <code>question, question_no</code>; assignment: <code>questions, total_score</code>; discussion: <code>title</code>; post: <code>body</code>; comment: <code>description, upload_url</code>. PATCH accepts one or more listed fields. Delete returns <code>{"deleted":true}</code>.</p>
-        <p class="note"><strong>Profile scope:</strong> <code>GET /api/me/</code> reads the caller profile. The profile-image upload route updates only the caller's avatar; other profile editing, account/role administration, and Django login/signup are not available through this API.</p>
+        <p class="note"><strong>Profile scope:</strong> <code>GET /api/me/</code> reads the caller profile. Tutors can update their public name, biography, expertise, credentials, and private CV reference with <code>PATCH /api/me/tutor-profile/</code>. Tutor CVs are stored privately in the <code>Tutor_CVs</code> bucket and are accessible only to the Tutor and Admins; profile-image upload updates only the caller's avatar.</p>
         <h3>Read models</h3>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Resource</th><th>Fields returned</th></tr></thead>
             <tbody>
-              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, outcomes, requirements, thumbnail_url, certificate, certificate_template, timeframe_days, weekly_plan, created_at, updated_at</code></td></tr>
-              <tr><td>Public course instructor</td><td><code>id, first_name, second_name, avatar, country, socials, bio</code> (no email or phone)</td></tr>
+              <tr><td>Course</td><td><code>id, title, slug, summary, description, level, instructor_id, status, category_id, price, currency, language, outcomes, requirements, thumbnail_url, certificate, certificate_template, timeframe_days, weekly_plan, created_at, updated_at</code></td></tr>
+              <tr><td>Public course instructor</td><td><code>id, first_name, second_name, full_name, avatar, country, socials, bio, area_of_expertise, academic_credentials</code>; private CV references, email, and phone are excluded.</td></tr>
               <tr><td>Tutor student enrollments</td><td><code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code>; scoped to tutor-owned courses, or all courses for Admin.</td></tr>
-              <tr><td><code>GET /api/me/</code></td><td><code>profile</code>: <code>id, first_name, second_name, email, phone, country, socials, role, avatar, bio</code></td></tr>
+              <tr><td><code>GET /api/me/</code></td><td><code>profile</code>: <code>id, first_name, second_name, email, phone, country, socials, role, avatar, bio, area_of_expertise, academic_credentials, cv_url</code></td></tr>
               <tr><td>Enrollment</td><td><code>id, user_id, course_id, created_at, updated_at, completed_at</code></td></tr>
               <tr><td>Tutor student enrollment</td><td><code>id, user_id, course_id, created_at, avatar, first_name, second_name, email, course_title, progress</code>; progress is completed lessons as a percentage of the course lesson count.</td></tr>
               <tr><td>Category</td><td><code>id, name, slug, description, created_at, updated_at</code></td></tr>

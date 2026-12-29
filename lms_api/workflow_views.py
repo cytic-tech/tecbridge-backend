@@ -52,12 +52,15 @@ COMMENT_FIELDS = (
 LEARNING_PATH_FIELDS = (
     'id,slug,title,description,summary,category,duration,level,featured,skills,position'
 )
-LESSON_TYPES = {'Video', 'Audio', 'Text', 'Pdf', 'PPT'}
+LESSON_TYPES = {'Video', 'Audio', 'Text', 'Pdf', 'PPT', 'Word'}
 logger = logging.getLogger(__name__)
 PROFILE_IMAGE_BUCKET = 'Profile_Images'
 RESOURCE_BUCKET = 'Resources'
 COURSE_THUMBNAIL_BUCKET = 'Course_Thumbnails'
 ASSIGNMENT_SUBMISSIONS_BUCKET = 'Assignment_Submissions'
+TUTOR_CV_BUCKET = 'Tutor_CVs'
+TUTOR_CV_MAX_BYTES = 10 * 1024 * 1024
+TUTOR_CV_SIGNED_URL_TTL = 300
 PROFILE_IMAGE_TYPES = {
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
@@ -364,6 +367,13 @@ def _image_signature_matches(uploaded_file: UploadedFile, content_type: str) -> 
     return False
 
 
+def _pdf_signature_matches(uploaded_file: UploadedFile) -> bool:
+    uploaded_file.seek(0)
+    header = uploaded_file.read(5)
+    uploaded_file.seek(0)
+    return header == b'%PDF-'
+
+
 def _certificate_branding_payload(payload: dict) -> dict:
     payload = _allowed(
         payload,
@@ -507,6 +517,113 @@ def upload_profile_image(request: HttpRequest):
         _remove_storage_object(client, PROFILE_IMAGE_BUCKET, path)
         raise
     return JsonResponse({'avatar': avatar_url, 'path': path}, status=201)
+
+
+@api_errors
+@api_methods('GET', 'POST', 'DELETE')
+def tutor_cv(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'tutor', 'admin')
+
+    tutor_id = profile['id']
+    if str(profile.get('role', '')).strip().lower() == 'admin':
+        requested_tutor_id = request.GET.get('tutor_id', '').strip()
+        if request.method != 'GET' or not requested_tutor_id:
+            raise ApiProblem(403, 'Only tutors can upload or remove their own CV.')
+        tutor_id = requested_tutor_id
+        tutor_id = str(_uuid(tutor_id, 'tutor_id'))
+    elif request.GET.get('tutor_id'):
+        raise ApiProblem(403, 'Tutors can only access their own CV.')
+
+    tutor = (
+        client.table('users')
+        .select('id,role,cv_url')
+        .eq('id', tutor_id)
+        .limit(1)
+        .execute()
+        .data
+    )
+    if not tutor:
+        raise ApiProblem(404, 'Tutor profile not found.')
+    tutor_profile = tutor[0]
+    if str(tutor_profile.get('role', '')).strip().lower() != 'tutor':
+        raise ApiProblem(404, 'Tutor profile not found.')
+
+    cv_reference = tutor_profile.get('cv_url')
+
+    if request.method == 'GET':
+        if not cv_reference:
+            return JsonResponse({'cv': None, 'accessible': False})
+        if cv_reference.startswith('https://'):
+            parsed = urlsplit(cv_reference)
+            if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ApiProblem(404, 'The tutor CV is unavailable.')
+            return JsonResponse({
+                'cv_url': cv_reference,
+                'download_url': cv_reference,
+                'expires_in': None,
+            })
+
+        if not re.fullmatch(
+            rf'{re.escape(tutor_id)}/[0-9a-f]{{32}}\.pdf',
+            cv_reference,
+        ):
+            raise ApiProblem(404, 'The tutor CV is unavailable.')
+        result = client.storage.from_(TUTOR_CV_BUCKET).create_signed_url(
+            cv_reference,
+            TUTOR_CV_SIGNED_URL_TTL,
+        )
+        signed_url = result.get('signedURL')
+        if not signed_url:
+            raise ApiProblem(502, 'Supabase Storage did not return a signed CV URL.')
+        return JsonResponse({
+            'download_url': signed_url,
+            'expires_in': TUTOR_CV_SIGNED_URL_TTL,
+        })
+
+    if request.method == 'DELETE':
+        try:
+            client.rpc(
+                'set_own_tutor_cv',
+                {'p_cv_reference': None},
+            ).execute()
+        except APIError:
+            raise
+        if cv_reference and not cv_reference.startswith('https://'):
+            _remove_storage_object(client, TUTOR_CV_BUCKET, cv_reference)
+        return JsonResponse({'removed': True})
+
+    uploaded_file, extension, content_type = _upload_details(
+        request,
+        {'.pdf': 'application/pdf'},
+        TUTOR_CV_MAX_BYTES,
+        'Tutor CV',
+    )
+    if not _pdf_signature_matches(uploaded_file):
+        raise ApiProblem(415, 'The uploaded CV content does not match a PDF file.')
+
+    path = f'{profile["id"]}/{uuid4().hex}{extension}'
+    _upload_to_storage(client, TUTOR_CV_BUCKET, path, uploaded_file, content_type)
+    try:
+        client.rpc(
+            'set_own_tutor_cv',
+            {'p_cv_reference': path},
+        ).execute()
+    except APIError:
+        _remove_storage_object(client, TUTOR_CV_BUCKET, path)
+        raise
+
+    if cv_reference and not cv_reference.startswith('https://'):
+        if re.fullmatch(rf'{re.escape(profile["id"])}/[0-9a-f]{{32}}\.pdf', cv_reference):
+            _remove_storage_object(client, TUTOR_CV_BUCKET, cv_reference)
+
+    return JsonResponse({
+        'cv': {
+            'path': path,
+            'visibility': 'Private - only the tutor and authorized administrators',
+        },
+        'replaced': bool(cv_reference),
+    }, status=201)
 
 
 @api_errors
@@ -771,7 +888,7 @@ def module_lessons(request: HttpRequest, module_id: str):
     for field in ('title', 'type'):
         _text(payload, field, required=True)
     if payload['type'] not in LESSON_TYPES:
-        raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, or PPT.')
+        raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, PPT, or Word.')
     _integer(payload, 'position', required=True)
     _integer(payload, 'xp_value')
     notes = payload.get('notes', {})
@@ -824,7 +941,7 @@ def lesson_detail(request: HttpRequest, lesson_id: str):
     if 'type' in payload:
         _text(payload, 'type')
         if payload['type'] not in LESSON_TYPES:
-            raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, or PPT.')
+            raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, PPT, or Word.')
     if 'notes' in payload and not isinstance(payload['notes'], dict):
         raise ApiProblem(400, 'notes must be a JSON object.')
     if payload.get('content_url') is not None and (
@@ -1714,21 +1831,47 @@ def certificates(request: HttpRequest):
         count = getattr(response, 'count', None)
         total = count if isinstance(count, int) else 0
         course_ids = list({row['course_id'] for row in rows})
+        courses_by_id = {}
         if course_ids:
             courses = (
                 client.table('course')
-                .select('id,title,slug')
+                .select('id,title,slug,price,certificate_price,certificate,certificate_template')
                 .in_('id', course_ids)
                 .limit(200)
                 .execute()
                 .data
             )
-            course_details = {course['id']: course for course in courses}
+            courses_by_id = {course['id']: course for course in courses}
+            paid_certificate_courses = [
+                course_id
+                for course_id, course in courses_by_id.items()
+                if int(course.get('price') or 0) <= 0
+                    and int(course.get('certificate_price') or 0) > 0
+            ]
+            paid_certificates = set()
+            if role == 'student' and paid_certificate_courses:
+                payments = _all_rows(
+                    client.table('lms_course_payments')
+                    .select('course_id')
+                    .eq('user_id', profile['id'])
+                    .eq('purpose', 'certificate')
+                    .eq('status', 'completed')
+                    .in_('course_id', paid_certificate_courses)
+                    .limit(200)
+                )
+                paid_certificates = {payment['course_id'] for payment in payments}
             rows = [
                 {
                     **row,
-                    'course_title': course_details.get(row['course_id'], {}).get('title'),
-                    'course_slug': course_details.get(row['course_id'], {}).get('slug'),
+                    'course_title': courses_by_id.get(row['course_id'], {}).get('title'),
+                    'course_slug': courses_by_id.get(row['course_id'], {}).get('slug'),
+                    'certificate_price': courses_by_id.get(row['course_id'], {}).get('certificate_price', 0),
+                    'course_price': courses_by_id.get(row['course_id'], {}).get('price', 0),
+                    'certificate_template': courses_by_id.get(row['course_id'], {}).get('certificate_template'),
+                    'certificate_paid': (
+                        int(courses_by_id.get(row['course_id'], {}).get('price') or 0) > 0
+                        or row['course_id'] in paid_certificates
+                    ),
                 }
                 for row in rows
             ]
@@ -1778,6 +1921,47 @@ def certificates(request: HttpRequest):
     if not certificate:
         raise ApiProblem(502, 'The database did not return the issued certificate.')
     return JsonResponse({'certificate': certificate}, status=200)
+
+
+@api_errors
+@api_methods('GET')
+def certificate_download_access(request: HttpRequest, certificate_id: str):
+    certificate_id = _uuid(certificate_id, 'certificate_id')
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'student')
+    certificate = _get_one(
+        client,
+        'certificate',
+        'id,course_id,user_id',
+        id=certificate_id,
+        user_id=profile['id'],
+    )
+    if not certificate:
+        raise ApiProblem(404, 'Certificate not found.')
+    course = _get_one(
+        client,
+        'course',
+        'id,price,certificate_price,certificate',
+        id=certificate['course_id'],
+    )
+    if not course or not course.get('certificate'):
+        raise ApiProblem(404, 'Certificate is not available for this course.')
+    if int(course.get('price') or 0) > 0:
+        return JsonResponse({'allowed': True, 'included': True})
+    if int(course.get('certificate_price') or 0) < 500:
+        raise ApiProblem(409, 'The tutor has not set a certificate price for this free course.')
+    payment = _get_one(
+        client,
+        'lms_course_payments',
+        'reference',
+        user_id=profile['id'],
+        course_id=certificate['course_id'],
+        purpose='certificate',
+        status='completed',
+    )
+    if not payment:
+        raise ApiProblem(402, 'Payment is required to download this certificate.')
+    return JsonResponse({'allowed': True, 'included': False})
 
 
 def _public_certificate_record(certificate_id: str) -> dict:

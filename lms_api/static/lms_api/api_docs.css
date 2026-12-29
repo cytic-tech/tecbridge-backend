@@ -374,6 +374,11 @@ h1 {
   color: var(--orange);
 }
 
+.method-delete {
+  background: #3b2022;
+  color: #ff9696;
+}
+
 .auth-badge {
   margin-left: auto;
   padding: 3px 8px;
@@ -901,6 +906,11 @@ kbd {
 .method-patch {
   background: #352c1a;
   color: var(--orange);
+}
+
+.method-delete {
+  background: #3b2022;
+  color: #ff9696;
 }
 
 .auth-required {

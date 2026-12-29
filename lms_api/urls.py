@@ -13,6 +13,8 @@ urlpatterns = [
         name='api-password-reset',
     ),
     path('me/', views.me, name='api-me'),
+    path('me/tutor-profile/', views.tutor_profile, name='api-tutor-profile'),
+    path('me/tutor-cv/', workflow_views.tutor_cv, name='api-tutor-cv'),
     path('admin/users/', views.admin_users, name='api-admin-users'),
     path('admin/users/<str:user_id>/role/', views.admin_user_role, name='api-admin-user-role'),
     path('admin/signup-requests/', views.admin_signup_requests, name='api-admin-signup-requests'),
@@ -25,6 +27,11 @@ urlpatterns = [
     path('admin/payments/settings/', payment_views.admin_payment_settings, name='api-admin-payment-settings'),
     path('courses/', views.courses, name='api-courses'),
     path('courses/<str:course_id>/', views.course_detail, name='api-course-detail'),
+    path(
+        'courses/<str:course_id>/reviews/',
+        views.course_review_history,
+        name='api-course-review-history',
+    ),
     path('courses/<str:course_id>/rating/', views.course_rating, name='api-course-rating'),
     path('courses/<str:course_id>/instructor/', views.course_instructor, name='api-course-instructor'),
     path('courses/<str:course_id>/thumbnail/', workflow_views.course_thumbnail, name='api-course-thumbnail'),
@@ -75,6 +82,11 @@ urlpatterns = [
     path('lessons/<str:lesson_id>/comments/', workflow_views.lesson_comments, name='api-lesson-comments'),
     path('comments/<str:comment_id>/', workflow_views.comment_detail, name='api-comment-detail'),
     path('certificates/', workflow_views.certificates, name='api-certificates'),
+    path(
+        'certificates/<str:certificate_id>/download-access/',
+        workflow_views.certificate_download_access,
+        name='api-certificate-download-access',
+    ),
     path(
         'certificates/<str:certificate_id>/verify/',
         workflow_views.certificate_verification,

@@ -22,18 +22,34 @@ logger = logging.getLogger(__name__)
 
 COURSE_FIELDS = (
     'id,title,slug,summary,description,level,instructor_id,status,'
-    'category_id,price,currency,outcomes,requirements,thumbnail_url,certificate,'
-    'certificate_template,'
+    'category_id,price,currency,language,outcomes,requirements,thumbnail_url,certificate,'
+    'certificate_template,certificate_price,'
     'timeframe_days,weekly_plan,created_at,updated_at'
 )
 ADMIN_DIRECTORY_FIELDS = 'id,first_name,second_name,email,role,avatar,bio,created_at'
 ADMIN_SIGNUP_REQUEST_FIELDS = 'id,first_name,second_name,email,created_at'
 COURSE_STATUSES = {'Draft', 'Pending Approval', 'Published', 'Cancelled'}
+COURSE_REVIEW_RUBRIC = {
+    'learning_outcomes',
+    'curriculum_quality',
+    'assessment_alignment',
+    'accessibility',
+    'pricing_and_metadata',
+}
 COURSE_LEVELS = {'General', 'Fundamental', 'Intermediate', 'Advanced'}
+COURSE_LANGUAGES = (
+    'English',
+    'French',
+    'Kiswahili',
+    'Luganda',
+    'Arabic',
+    'Spanish',
+    'Portuguese',
+)
 TUTOR_COURSE_FIELDS = {
     'title', 'slug', 'summary', 'description', 'level', 'category_id',
-    'price', 'currency', 'status', 'outcomes', 'requirements', 'thumbnail_url', 'certificate',
-    'certificate_template', 'timeframe_days', 'weekly_plan',
+    'price', 'currency', 'language', 'status', 'outcomes', 'requirements', 'thumbnail_url', 'certificate',
+    'certificate_template', 'certificate_price', 'timeframe_days', 'weekly_plan',
 }
 ADMIN_COURSE_FIELDS = TUTOR_COURSE_FIELDS | {'instructor_id'}
 COURSE_CERTIFICATE_TEMPLATES = {
@@ -68,6 +84,8 @@ def api_errors(view):
                 return JsonResponse({'error': 'Invalid or expired access token.'}, status=401)
             if error.code == '23505':
                 return JsonResponse({'error': 'A record with the same unique value already exists.'}, status=409)
+            if error.code == 'P0001':
+                return JsonResponse({'error': error.message}, status=409)
             if error.code == '42501':
                 return JsonResponse({'error': 'You do not have permission to perform this action.'}, status=403)
             if error.code == 'P0002':
@@ -124,6 +142,7 @@ def api_root(request):
         'service': 'Techbridge LMS API',
         'status': 'ok',
         'documentation': request.build_absolute_uri('/api/docs/'),
+        'course_languages': list(COURSE_LANGUAGES),
         'endpoints': [
             {'method': 'GET', 'path': '/api/docs/'},
             {'method': 'GET', 'path': '/api/health/'},
@@ -143,7 +162,7 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/features/learning-paths/{slug}/'},
             {'method': 'POST', 'path': '/api/uploads/profile-image/'},
             {'method': 'GET, POST', 'path': '/api/courses/'},
-            {'method': 'GET, PATCH', 'path': '/api/courses/{course_id}/'},
+            {'method': 'GET, PATCH, DELETE', 'path': '/api/courses/{course_id}/'},
             {'method': 'GET, POST', 'path': '/api/courses/{course_id}/rating/'},
             {'method': 'GET', 'path': '/api/courses/{course_id}/instructor/'},
             {'method': 'POST', 'path': '/api/courses/{course_id}/thumbnail/'},
@@ -191,6 +210,7 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/admin/certificates/'},
             {'method': 'GET', 'path': '/api/tutor/students/'},
             {'method': 'GET', 'path': '/api/me/'},
+            {'method': 'PATCH', 'path': '/api/me/tutor-profile/'},
             {'method': 'GET, POST', 'path': '/api/enrollments/'},
             {'method': 'PATCH', 'path': '/api/enrollments/{enrollment_id}/tasks/{task_id}/'},
         ],
@@ -409,7 +429,10 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
     if 'level' in payload and payload['level'] not in COURSE_LEVELS:
         raise ApiProblem(400, 'level must be General, Fundamental, Intermediate, or Advanced.')
     if 'status' in payload and payload['status'] not in COURSE_STATUSES:
-        raise ApiProblem(400, 'status must be Draft, Published, or Cancelled.')
+        raise ApiProblem(
+            400,
+            'status must be Draft, Pending Approval, Published, or Cancelled.',
+        )
     if 'certificate' in payload and not isinstance(payload['certificate'], bool):
         raise ApiProblem(400, 'certificate must be a boolean.')
     if 'certificate_template' in payload and (
@@ -436,6 +459,36 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
         or payload['price'] < 0
     ):
         raise ApiProblem(400, 'price must be a non-negative integer.')
+    if 'certificate_price' in payload and (
+        not isinstance(payload['certificate_price'], int)
+        or isinstance(payload['certificate_price'], bool)
+        or payload['certificate_price'] < 0
+        or (payload['certificate_price'] != 0 and payload['certificate_price'] < 500)
+        or payload['certificate_price'] > 10000000
+    ):
+        raise ApiProblem(
+            400,
+            'certificate_price must be 0 or an integer between 500 and 10000000.',
+        )
+    if 'language' in payload:
+        if (
+            not isinstance(payload['language'], str)
+            or not payload['language'].strip()
+            or len(payload['language'].strip()) > 100
+        ):
+            raise ApiProblem(
+                400,
+                'language must be one of: ' + ', '.join(COURSE_LANGUAGES) + '.',
+            )
+        supplied_language = payload['language'].strip()
+        language_by_lower = {language.lower(): language for language in COURSE_LANGUAGES}
+        canonical_language = language_by_lower.get(supplied_language.lower())
+        if canonical_language is None:
+            raise ApiProblem(
+                400,
+                'language must be one of: ' + ', '.join(COURSE_LANGUAGES) + '.',
+            )
+        payload['language'] = canonical_language
     for field in ('outcomes', 'requirements'):
         if field in payload and (
             not isinstance(payload[field], list)
@@ -446,11 +499,67 @@ def _validate_course_fields(payload: dict, allowed_fields: set[str]) -> dict:
 
 
 def _apply_course_approval_status(payload: dict, role: str) -> dict:
+    if role == 'tutor' and payload.get('status') == 'Pending Approval':
+        raise ApiProblem(400, 'Submit the course through the review workflow.')
     if role == 'tutor' and payload.get('status') == 'Published':
         payload['status'] = 'Pending Approval'
     elif role == 'admin' and payload.get('status') == 'Pending Approval':
         payload['status'] = 'Published'
     return payload
+
+
+def _validate_certificate_pricing(payload: dict, current: dict | None = None):
+    current = current or {}
+    certificate_enabled = payload.get('certificate', current.get('certificate', False))
+    course_price = payload.get('price', current.get('price', 0))
+    certificate_price = payload.get(
+        'certificate_price',
+        current.get('certificate_price', 0),
+    )
+    if certificate_enabled and course_price == 0 and certificate_price < 500:
+        raise ApiProblem(
+            400,
+            'Free courses offering certificates must set a certificate_price of at least 500.',
+        )
+
+
+def _validate_tutor_profile_fields(payload: dict) -> dict:
+    limits = {
+        'first_name': 100,
+        'second_name': 100,
+        'bio': 5000,
+        'area_of_expertise': 2000,
+        'academic_credentials': 4000,
+        'cv_url': 2048,
+    }
+    unsupported = set(payload) - set(limits)
+    if unsupported:
+        raise ApiProblem(
+            400,
+            f'Unsupported tutor profile fields: {", ".join(sorted(unsupported))}.',
+        )
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one tutor profile field to update.')
+
+    validated = {}
+    for field, value in payload.items():
+        if not isinstance(value, str):
+            raise ApiProblem(400, f'{field} must be a string.')
+        value = value.strip()
+        if len(value) > limits[field]:
+            raise ApiProblem(
+                400,
+                f'{field} must be at most {limits[field]} characters.',
+            )
+        if field == 'cv_url' and value:
+            try:
+                parsed = urlsplit(value)
+            except ValueError:
+                raise ApiProblem(400, 'cv_url must be a secure HTTPS URL.') from None
+            if parsed.scheme != 'https' or not parsed.netloc:
+                raise ApiProblem(400, 'cv_url must be a secure HTTPS URL.')
+        validated[field] = value
+    return validated
 
 
 def _validate_course_rating(value) -> int:
@@ -467,6 +576,19 @@ def _validate_course_rating_note(value) -> str | None:
     if len(value) > 1000:
         raise ApiProblem(400, 'note must be at most 1000 characters.')
     return value.strip() or None
+
+
+def _completion_timing(starts_at: datetime, completed_at: datetime | None, timeframe_days: int):
+    if starts_at is None or completed_at is None or not isinstance(timeframe_days, int):
+        return None, None
+    if timezone.is_naive(starts_at):
+        starts_at = timezone.make_aware(starts_at, timezone.get_current_timezone())
+    if timezone.is_naive(completed_at):
+        completed_at = timezone.make_aware(completed_at, timezone.get_current_timezone())
+    deadline = starts_at + timedelta(days=timeframe_days)
+    timing = 'on_time' if completed_at <= deadline else 'late'
+    duration_days = round((completed_at - starts_at).total_seconds() / 86400, 2)
+    return timing, duration_days
 
 
 def _validate_weekly_plan(value):
@@ -611,7 +733,8 @@ def courses(request):
                 raise ApiProblem(400, 'status must contain valid course statuses.')
             query = query.in_('status', list(dict.fromkeys(statuses)))
         response = query.order('created_at', desc=True).limit(50).execute()
-        results = _attach_course_rating_summaries(client, response.data)
+        results = _attach_public_course_instructors(client, response.data)
+        results = _attach_course_rating_summaries(client, results)
         response = JsonResponse({'results': results}, status=200)
         if not authorization and request.GET.get('status') is None:
             response['Cache-Control'] = 'public, max-age=5, must-revalidate'
@@ -625,7 +748,12 @@ def courses(request):
     role = str(profile.get('role', '')).strip().lower()
     allowed_fields = ADMIN_COURSE_FIELDS if role == 'admin' else TUTOR_COURSE_FIELDS
     payload = _validate_course_fields(_json_body(request), allowed_fields)
-    payload = _apply_course_approval_status(payload, role)
+    _validate_certificate_pricing(payload)
+    submit_for_review = role == 'tutor' and payload.get('status') == 'Published'
+    if submit_for_review:
+        payload['status'] = 'Draft'
+    else:
+        payload = _apply_course_approval_status(payload, role)
     for required in ('title', 'slug', 'summary', 'description', 'level'):
         if not isinstance(payload.get(required), str) or not payload[required].strip():
             raise ApiProblem(400, f'{required} is required and must be a non-empty string.')
@@ -646,13 +774,27 @@ def courses(request):
             payload['weekly_plan'],
         )
     response = client.table('course').insert(record).execute()
-    response = JsonResponse({'course': response.data[0]}, status=201)
+    course = response.data[0]
+    if submit_for_review:
+        review_result = client.rpc(
+            'record_course_review',
+            {
+                'p_course_id': record['id'],
+                'p_action': 'submit',
+                'p_rubric': {},
+                'p_feedback': None,
+            },
+        ).execute().data
+        if not review_result or not review_result.get('course'):
+            raise ApiProblem(502, 'The course was created but could not be submitted for review.')
+        course = review_result['course']
+    response = JsonResponse({'course': course}, status=201)
     response['Cache-Control'] = 'private, no-store'
     return response
 
 
 @api_errors
-@api_methods('GET', 'PATCH')
+@api_methods('GET', 'PATCH', 'DELETE')
 def course_detail(request, course_id: str):
     course_id = _uuid(course_id, 'course_id')
     if request.method == 'GET':
@@ -671,27 +813,146 @@ def course_detail(request, course_id: str):
 
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
+    if request.method == 'DELETE':
+        result = client.rpc(
+            'delete_lms_course',
+            {'p_course_id': course_id},
+        ).execute().data
+        if not isinstance(result, dict) or result.get('deleted') is not True:
+            raise ApiProblem(502, 'The course could not be deleted.')
+        response = JsonResponse(result)
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
     role = str(profile.get('role', '')).strip().lower()
     allowed_fields = ADMIN_COURSE_FIELDS if role == 'admin' else TUTOR_COURSE_FIELDS
     payload = _validate_course_fields(_json_body(request), allowed_fields)
-    payload = _apply_course_approval_status(payload, role)
-    if not payload:
+    submit_for_review = role == 'tutor' and payload.get('status') == 'Published'
+    if submit_for_review:
+        payload.pop('status')
+    else:
+        payload = _apply_course_approval_status(payload, role)
+    if not payload and not submit_for_review:
         raise ApiProblem(400, 'Provide at least one course field to update.')
+    if {'price', 'certificate', 'certificate_price'}.intersection(payload):
+        current = (
+            client.table('course')
+            .select('price,certificate,certificate_price')
+            .eq('id', course_id)
+            .maybe_single()
+            .execute()
+        )
+        if current is None or not current.data:
+            raise ApiProblem(404, 'Course not found.')
+        _validate_certificate_pricing(payload, current.data)
     if 'weekly_plan' in payload:
         _validate_weekly_plan_curriculum_references(client, course_id, payload['weekly_plan'])
-    payload['updated_at'] = timezone.now().isoformat()
-    response = (
-        client.table('course')
-        .update(payload)
-        .eq('id', course_id)
-        .select(COURSE_FIELDS)
-        .execute()
-    )
-    if not response.data:
-        raise ApiProblem(404, 'Course not found or you do not have permission to update it.')
-    response_json = JsonResponse({'course': response.data[0]})
+    course = None
+    if payload:
+        payload['updated_at'] = timezone.now().isoformat()
+        response = (
+            client.table('course')
+            .update(payload)
+            .eq('id', course_id)
+            .select(COURSE_FIELDS)
+            .execute()
+        )
+        if not response.data:
+            raise ApiProblem(404, 'Course not found or you do not have permission to update it.')
+        course = response.data[0]
+    if submit_for_review:
+        review_result = client.rpc(
+            'record_course_review',
+            {
+                'p_course_id': course_id,
+                'p_action': 'submit',
+                'p_rubric': {},
+                'p_feedback': None,
+            },
+        ).execute().data
+        if not review_result or not review_result.get('course'):
+            raise ApiProblem(502, 'The course changes were saved but submission for review failed.')
+        course = review_result['course']
+    response_json = JsonResponse({'course': course})
     response_json['Cache-Control'] = 'private, no-store'
     return response_json
+
+
+@api_errors
+@api_methods('GET', 'POST')
+def course_review_history(request, course_id: str):
+    course_id = _uuid(course_id, 'course_id')
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'tutor', 'admin')
+    role = str(profile.get('role', '')).strip().lower()
+
+    course_response = (
+        client.table('course')
+        .select('id,instructor_id,status')
+        .eq('id', course_id)
+        .maybe_single()
+        .execute()
+    )
+    course = course_response.data if course_response is not None else None
+    if not course:
+        raise ApiProblem(404, 'Course not found.')
+    if role == 'tutor' and course.get('instructor_id') != profile.get('id'):
+        raise ApiProblem(403, 'You can only view review history for your own courses.')
+
+    if request.method == 'GET':
+        response = (
+            client.table('course_reviews')
+            .select('id,course_id,reviewer_id,action,rubric,feedback,created_at')
+            .eq('course_id', course_id)
+            .order('created_at', desc=True)
+            .order('id', desc=True)
+            .execute()
+        )
+        result = JsonResponse({'results': response.data or []})
+        result['Cache-Control'] = 'private, no-store'
+        return result
+
+    payload = _json_body(request)
+    if set(payload) - {'action', 'rubric', 'feedback'}:
+        raise ApiProblem(400, 'Only action, rubric, and feedback are accepted.')
+    action = payload.get('action')
+    if role == 'tutor' and action != 'submit':
+        raise ApiProblem(403, 'Tutors can only submit their courses for review.')
+    if role == 'admin' and action not in {'approve', 'request_changes'}:
+        raise ApiProblem(400, 'Admins must approve the course or request changes.')
+
+    rubric = payload.get('rubric', {})
+    if not isinstance(rubric, dict) or any(
+        key not in COURSE_REVIEW_RUBRIC or not isinstance(value, bool)
+        for key, value in rubric.items()
+    ):
+        raise ApiProblem(400, 'rubric must contain boolean values for supported review criteria.')
+    if action == 'approve' and rubric != {key: True for key in COURSE_REVIEW_RUBRIC}:
+        raise ApiProblem(400, 'Complete every rubric item before approving.')
+
+    feedback = payload.get('feedback')
+    if feedback is not None and not isinstance(feedback, str):
+        raise ApiProblem(400, 'feedback must be a string.')
+    feedback = feedback.strip() if isinstance(feedback, str) else None
+    if action == 'request_changes' and not feedback:
+        raise ApiProblem(400, 'Feedback is required when requesting changes.')
+    if feedback is not None and len(feedback) > 3000:
+        raise ApiProblem(400, 'feedback must be 3000 characters or fewer.')
+
+    result = client.rpc(
+        'record_course_review',
+        {
+            'p_course_id': course_id,
+            'p_action': action,
+            'p_rubric': rubric,
+            'p_feedback': feedback,
+        },
+    ).execute().data
+    if not result:
+        raise ApiProblem(502, 'The course review decision was not saved.')
+    response = JsonResponse(result)
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 def _attach_course_rating_summaries(client, courses: list[dict]) -> list[dict]:
@@ -706,6 +967,35 @@ def _attach_course_rating_summaries(client, courses: list[dict]) -> list[dict]:
         }
         for course in courses
     ]
+
+
+def _attach_public_course_instructors(client, courses: list[dict]) -> list[dict]:
+    course_ids = list(dict.fromkeys(
+        str(course['id']) for course in courses if course.get('id')
+    ))
+    if not course_ids:
+        return courses
+    response = client.rpc(
+        'get_public_course_instructor_profiles',
+        {'p_course_ids': course_ids},
+        get=True,
+    ).execute()
+    instructors_by_course = {
+        str(instructor['course_id']): instructor
+        for instructor in (response.data or [])
+    }
+    results = []
+    for course in courses:
+        instructor = instructors_by_course.get(str(course.get('id')))
+        if instructor:
+            course = {
+                **course,
+                'instructor_name': instructor.get('full_name'),
+                'instructor_first_name': instructor.get('first_name'),
+                'instructor_second_name': instructor.get('second_name'),
+            }
+        results.append(course)
+    return results
 
 
 def _course_rating_summaries(client, course_ids: list[str]) -> dict[str, dict]:
@@ -991,6 +1281,16 @@ def enrollments(request):
             timeframe_days = row['timeframe_days']
             original_deadline = starts_at + timedelta(days=timeframe_days)
             expires_at = _parse_datetime(row['expires_at'], 'enrollment expires_at')
+            completed_at = (
+                _parse_datetime(row['completed_at'], 'enrollment completed_at')
+                if row.get('completed_at')
+                else None
+            )
+            completion_timing, completion_duration_days = _completion_timing(
+                starts_at,
+                completed_at,
+                timeframe_days,
+            )
             if row['id'] in released_plans_by_enrollment:
                 weekly_plan = released_plans_by_enrollment[row['id']]
             else:
@@ -1027,6 +1327,8 @@ def enrollments(request):
                 **enrollment_data,
                 'status': status,
                 'original_deadline_at': original_deadline.isoformat(),
+                'completion_duration_days': completion_duration_days,
+                'completion_timing': completion_timing,
                 'weekly_plan': weekly_plan,
                 'weekly_plan_total_weeks': len(row['weekly_plan_snapshot']),
                 'completed_task_ids': completed_task_ids,
@@ -1238,3 +1540,18 @@ def _parse_datetime(value, field: str):
 def me(request):
     _, profile = _authenticated_user(request)
     return JsonResponse({'profile': profile})
+
+
+@api_errors
+@api_methods('PATCH')
+def tutor_profile(request):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'tutor')
+    payload = _validate_tutor_profile_fields(_json_body(request))
+    response = client.rpc(
+        'update_own_tutor_profile',
+        {'p_profile': payload},
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'The tutor profile could not be updated.')
+    return JsonResponse({'profile': response.data})

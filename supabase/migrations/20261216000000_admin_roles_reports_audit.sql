@@ -775,19 +775,27 @@ begin
         group by tc.instructor_id
     ),
     enrollment_progress as (
-        select tc.instructor_id, e.id as enrollment_id, e.user_id,
-               e.completed_at,
+        select ranked.instructor_id, ranked.id as enrollment_id, ranked.user_id,
+               ranked.completed_at,
                count(l.id)::integer as lessons_total,
                count(l.id) filter (
                    where lp.completed_at is not null
                )::integer as lessons_completed
-        from tutor_courses tc
-        join public.enrollment e on e.course_id = tc.id
-        left join public.module m on m.course_id = tc.id
+        from (
+            select tc.instructor_id, e.*,
+                   pg_catalog.row_number() over (
+                       partition by e.user_id, e.course_id
+                       order by e.attempt_number desc, e.created_at desc
+                   ) attempt_rank
+            from tutor_courses tc
+            join public.enrollment e on e.course_id = tc.id
+        ) ranked
+        left join public.module m on m.course_id = ranked.course_id
         left join public.lesson l on l.module_id = m.id
         left join public.lesson_progress lp
-          on lp.lesson_id = l.id and lp.user_id = e.user_id
-        group by tc.instructor_id, e.id, e.user_id, e.completed_at
+          on lp.lesson_id = l.id and lp.user_id = ranked.user_id
+        where ranked.attempt_rank = 1
+        group by ranked.instructor_id, ranked.id, ranked.user_id, ranked.completed_at
     ),
     enrollment_stats as (
         select ep.instructor_id,

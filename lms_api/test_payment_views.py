@@ -69,10 +69,12 @@ class PaymentViewTests(TestCase):
             'data': {'transaction': {'status': 'processing'}},
         }
 
+        course_id = str(uuid4())
         request = RequestFactory().post(
             '/api/payments/makypay/',
             data=json.dumps({
-                'course_id': str(uuid4()),
+                'course_id': course_id,
+                'purpose': 'certificate',
                 'method': 'mobile_money',
                 'phone_number': '0772123456',
             }),
@@ -85,6 +87,12 @@ class PaymentViewTests(TestCase):
         self.assertEqual(
             makypay_request.call_args.kwargs['form_data']['callback_url'],
             'https://payments.example.com/makypay-webhook',
+        )
+        payment_order.assert_called_once_with(
+            client,
+            course_id,
+            'mobile_money',
+            'certificate',
         )
 
     def test_uganda_phone_accepts_documented_formats(self):

@@ -2335,7 +2335,7 @@ as $$
     from (
         select distinct on (user_id, course_id) *
         from public.enrollment
-        order by user_id, course_id, attempt_number desc
+        order by user_id, course_id, attempt_number desc, created_at desc
     ) e
     join public.course c on c.id = e.course_id
     join public.users student on student.id = e.user_id
@@ -5769,19 +5769,27 @@ begin
         group by tc.instructor_id
     ),
     enrollment_progress as (
-        select tc.instructor_id, e.id as enrollment_id, e.user_id,
-               e.completed_at,
+        select ranked.instructor_id, ranked.id as enrollment_id, ranked.user_id,
+               ranked.completed_at,
                count(l.id)::integer as lessons_total,
                count(l.id) filter (
                    where lp.completed_at is not null
                )::integer as lessons_completed
-        from tutor_courses tc
-        join public.enrollment e on e.course_id = tc.id
-        left join public.module m on m.course_id = tc.id
+        from (
+            select tc.instructor_id, e.*,
+                   pg_catalog.row_number() over (
+                       partition by e.user_id, e.course_id
+                       order by e.attempt_number desc, e.created_at desc
+                   ) attempt_rank
+            from tutor_courses tc
+            join public.enrollment e on e.course_id = tc.id
+        ) ranked
+        left join public.module m on m.course_id = ranked.course_id
         left join public.lesson l on l.module_id = m.id
         left join public.lesson_progress lp
-          on lp.lesson_id = l.id and lp.user_id = e.user_id
-        group by tc.instructor_id, e.id, e.user_id, e.completed_at
+          on lp.lesson_id = l.id and lp.user_id = ranked.user_id
+        where ranked.attempt_rank = 1
+        group by ranked.instructor_id, ranked.id, ranked.user_id, ranked.completed_at
     ),
     enrollment_stats as (
         select ep.instructor_id,
@@ -8235,3 +8243,765 @@ before insert or update of status on public.course
 for each row
 execute function public.require_admin_course_approval();
 -- <<< END 20261227010000_course_approval_workflow.sql
+
+
+-- >>> BEGIN 20261229000000_certificate_fees_word_lessons.sql
+alter table public.course
+    add column if not exists certificate_price integer not null default 0
+        check (certificate_price >= 0);
+
+alter table public.lms_course_payments
+    add column if not exists purpose text not null default 'course'
+        check (purpose in ('course', 'certificate'));
+
+alter table public.lesson
+    drop constraint if exists lesson_type_check;
+alter table public.lesson
+    add constraint lesson_type_check
+    check (type in ('Video', 'Audio', 'Text', 'Pdf', 'PPT', 'Word'));
+
+update storage.buckets
+set allowed_mime_types = array_append(
+    array_append(allowed_mime_types, 'application/msword'),
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+)
+where id = 'media'
+  and not ('application/msword' = any(allowed_mime_types))
+  and not (
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      = any(allowed_mime_types)
+  );
+
+drop function if exists public.create_lms_payment_order(uuid, text);
+
+create or replace function public.create_lms_payment_order(
+    p_course_id uuid,
+    p_method text,
+    p_purpose text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_course public.course%rowtype;
+    v_commission integer;
+    v_amount integer;
+    v_platform_amount integer;
+    v_payment public.lms_course_payments%rowtype;
+    v_existing public.enrollment%rowtype;
+begin
+    if v_user_id is null or not public.can_learn_lms_course(p_course_id) then
+        raise exception 'Course purchase is not available to this account'
+            using errcode = '42501';
+    end if;
+    if p_method is null or p_method not in ('mobile_money', 'card') then
+        raise exception 'Payment method must be mobile_money or card'
+            using errcode = '22023';
+    end if;
+    if p_purpose is null or p_purpose not in ('course', 'certificate') then
+        raise exception 'Payment purpose must be course or certificate'
+            using errcode = '22023';
+    end if;
+
+    perform pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtext(v_user_id::text),
+        pg_catalog.hashtext(p_course_id::text)
+    );
+
+    select * into v_course
+    from public.course
+    where id = p_course_id and status = 'Published'
+    for share;
+    if not found then
+        raise exception 'Published course not found' using errcode = 'P0002';
+    end if;
+    if v_course.instructor_id is null then
+        raise exception 'Course tutor is not available for payouts'
+            using errcode = '22023';
+    end if;
+
+    if p_purpose = 'course' then
+        v_amount := v_course.price;
+        if v_amount < 500 or v_amount > 10000000
+           or coalesce(v_course.currency, 'UGX') <> 'UGX' then
+            raise exception 'Course price is not supported by MakyPay'
+                using errcode = '22023';
+        end if;
+        select * into v_existing
+        from public.enrollment
+        where user_id = v_user_id and course_id = p_course_id
+        order by attempt_number desc
+        limit 1
+        for update;
+        if found and (
+            v_existing.completed_at is not null
+            or v_existing.expires_at > pg_catalog.now()
+        ) then
+            raise exception 'An active or completed enrollment already exists'
+                using errcode = '23505';
+        end if;
+    else
+        v_amount := v_course.certificate_price;
+        if not v_course.certificate
+           or v_course.price > 0
+           or v_amount < 500
+           or v_amount > 10000000
+           or coalesce(v_course.currency, 'UGX') <> 'UGX' then
+            raise exception 'This course does not have a payable certificate'
+                using errcode = '22023';
+        end if;
+        if not exists (
+            select 1 from public.enrollment
+            where user_id = v_user_id
+              and course_id = p_course_id
+              and completed_at is not null
+        ) or not exists (
+            select 1 from public.certificate
+            where user_id = v_user_id and course_id = p_course_id
+        ) then
+            raise exception 'Course completion and certificate issuance are required'
+                using errcode = '42501';
+        end if;
+        if exists (
+            select 1 from public.lms_course_payments
+            where user_id = v_user_id
+              and course_id = p_course_id
+              and purpose = 'certificate'
+              and status = 'completed'
+        ) then
+            raise exception 'Certificate payment is already complete'
+                using errcode = '23505';
+        end if;
+    end if;
+
+    if p_method = 'card' and v_amount > 100000 then
+        raise exception 'Card payments are limited to UGX 100,000 per payment'
+            using errcode = '22023';
+    end if;
+
+    select commission_percent into v_commission
+    from public.lms_payment_settings
+    where id = true;
+    v_platform_amount := pg_catalog.round(
+        v_amount::numeric * v_commission / 100
+    )::integer;
+
+    if v_commission < 100 and not exists (
+        select 1 from public.lms_tutor_payment_destinations destination
+        where destination.user_id = v_course.instructor_id
+    ) then
+        raise exception 'Course tutor has not configured a MakyPay payout destination'
+            using errcode = '22023';
+    end if;
+
+    insert into public.lms_course_payments (
+        user_id, course_id, instructor_id, course_title, course_slug, method,
+        amount, currency, commission_percent, platform_amount, instructor_amount,
+        purpose
+    )
+    values (
+        v_user_id, v_course.id, v_course.instructor_id, v_course.title, v_course.slug,
+        p_method, v_amount, 'UGX', v_commission, v_platform_amount,
+        v_amount - v_platform_amount, p_purpose
+    )
+    returning * into v_payment;
+
+    return pg_catalog.to_jsonb(v_payment);
+end;
+$$;
+
+revoke all on function public.create_lms_payment_order(uuid, text, text)
+    from public, anon;
+grant execute on function public.create_lms_payment_order(uuid, text, text)
+    to authenticated;
+
+create or replace function public.complete_lms_lesson(p_lesson_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_course_id uuid;
+    v_enrollment_id uuid;
+    v_xp integer;
+    v_progress public.lesson_progress%rowtype;
+    v_was_complete boolean;
+begin
+    if v_user_id is null then
+        raise exception 'Authentication is required' using errcode = '42501';
+    end if;
+
+    select m.course_id, l.xp_value into v_course_id, v_xp
+    from public.lesson l
+    join public.module m on m.id = l.module_id
+    where l.id = p_lesson_id;
+    if v_course_id is null then
+        raise exception 'Lesson not found' using errcode = 'P0002';
+    end if;
+    if not public.can_learn_lms_course(v_course_id) then
+        raise exception 'Only students and tutors learning another tutor''s published course may complete lessons'
+            using errcode = '42501';
+    end if;
+
+    select e.id into v_enrollment_id
+    from public.enrollment e
+    where e.user_id = v_user_id
+      and e.course_id = v_course_id
+      and e.completed_at is null
+      and e.expires_at > pg_catalog.now()
+    order by e.attempt_number desc
+    limit 1
+    for update;
+    if v_enrollment_id is null then
+        raise exception 'An active enrollment is required' using errcode = '42501';
+    end if;
+
+    if exists (
+        select 1
+        from public.quizzes quiz
+        where quiz.lesson_id = p_lesson_id
+          and not exists (
+              select 1
+              from public.quiz_table attempt
+              where attempt.quiz_id = quiz.id
+                and attempt.user_id = v_user_id
+                and attempt.is_passed
+          )
+    ) then
+        raise exception 'Pass each lesson quiz before continuing' using errcode = '42501';
+    end if;
+
+    perform pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtext(v_user_id::text),
+        pg_catalog.hashtext(p_lesson_id::text)
+    );
+    select * into v_progress
+    from public.lesson_progress p
+    where p.user_id = v_user_id and p.lesson_id = p_lesson_id
+    for update;
+    v_was_complete := found and v_progress.completed_at is not null;
+
+    if not found then
+        insert into public.lesson_progress (user_id, lesson_id, completed_at)
+        values (v_user_id, p_lesson_id, pg_catalog.now())
+        returning * into v_progress;
+    elsif not v_was_complete then
+        update public.lesson_progress
+        set completed_at = pg_catalog.now()
+        where id = v_progress.id
+        returning * into v_progress;
+    end if;
+
+    if not v_was_complete and v_xp > 0 then
+        insert into public.xp_events (user_id, source_type, source_id, points)
+        values (v_user_id, 'lesson', p_lesson_id, v_xp)
+        on conflict do nothing;
+    end if;
+
+    if not exists (
+        select 1
+        from public.lesson l
+        join public.module m on m.id = l.module_id
+        left join public.lesson_progress p
+          on p.lesson_id = l.id
+         and p.user_id = v_user_id
+         and p.completed_at is not null
+        where m.course_id = v_course_id and p.id is null
+    ) and not exists (
+        select 1
+        from public.quizzes quiz
+        join public.lesson lesson on lesson.id = quiz.lesson_id
+        join public.module module on module.id = lesson.module_id
+        where module.course_id = v_course_id
+          and not exists (
+              select 1 from public.quiz_table attempt
+              where attempt.quiz_id = quiz.id
+                and attempt.user_id = v_user_id
+                and attempt.is_passed
+          )
+    ) and not exists (
+        select 1
+        from public.assignment assignment
+        join public.module module on module.id = assignment.module_id
+        where module.course_id = v_course_id
+          and not exists (
+              select 1
+              from public.assignment_upload submission
+              where submission.assignment_id = assignment.id
+                and submission.user_id = v_user_id
+                and submission.score is not null
+                and assignment.total_score > 0
+                and submission.score * 100
+                    >= assignment.total_score * assignment.pass_mark
+          )
+    ) then
+        update public.enrollment
+        set completed_at = coalesce(completed_at, pg_catalog.now()::text)
+        where id = v_enrollment_id;
+    end if;
+    return pg_catalog.to_jsonb(v_progress);
+end;
+$$;
+
+create or replace function public.is_lms_course_complete(
+    p_user_id uuid,
+    p_course_id uuid
+)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+    if not public.is_lms_staff(p_course_id) then
+        raise exception 'Course staff access is required' using errcode = '42501';
+    end if;
+    return exists (
+        select 1
+        from public.enrollment e
+        where e.user_id = p_user_id and e.course_id = p_course_id
+    )
+    and exists (
+        select 1 from public.lesson lesson
+        join public.module module on module.id = lesson.module_id
+        where module.course_id = p_course_id
+    )
+    and not exists (
+        select 1
+        from public.lesson lesson
+        join public.module module on module.id = lesson.module_id
+        left join public.lesson_progress progress
+          on progress.lesson_id = lesson.id
+         and progress.user_id = p_user_id
+         and progress.completed_at is not null
+        where module.course_id = p_course_id and progress.id is null
+    )
+    and not exists (
+        select 1
+        from public.quizzes quiz
+        join public.lesson lesson on lesson.id = quiz.lesson_id
+        join public.module module on module.id = lesson.module_id
+        where module.course_id = p_course_id
+          and not exists (
+              select 1 from public.quiz_table attempt
+              where attempt.quiz_id = quiz.id
+                and attempt.user_id = p_user_id
+                and attempt.is_passed
+          )
+    )
+    and not exists (
+        select 1
+        from public.assignment assignment
+        join public.module module on module.id = assignment.module_id
+        where module.course_id = p_course_id
+          and not exists (
+              select 1
+              from public.assignment_upload submission
+              where submission.assignment_id = assignment.id
+                and submission.user_id = p_user_id
+                and submission.score is not null
+                and assignment.total_score > 0
+                and submission.score * 100
+                    >= assignment.total_score * assignment.pass_mark
+          )
+    );
+end;
+$$;
+
+revoke all on function public.complete_lms_lesson(uuid)
+    from public, anon, authenticated;
+grant execute on function public.complete_lms_lesson(uuid)
+    to authenticated;
+revoke all on function public.is_lms_course_complete(uuid, uuid)
+    from public, anon, authenticated;
+grant execute on function public.is_lms_course_complete(uuid, uuid)
+    to authenticated;
+
+-- <<< END 20261229000000_certificate_fees_word_lessons.sql
+
+-- >>> BEGIN 20261229010000_course_language_tutor_profiles.sql
+alter table public.course
+    add column if not exists language text;
+
+update public.course
+set language = 'English'
+where language is null or pg_catalog.btrim(language) = '';
+
+alter table public.course
+    alter column language set default 'English',
+    alter column language set not null;
+
+alter table public.users
+    add column if not exists area_of_expertise text not null default '',
+    add column if not exists academic_credentials text not null default '',
+    add column if not exists cv_url text;
+
+update public.users profile
+set first_name = coalesce(
+        nullif(pg_catalog.btrim(auth_user.raw_user_meta_data ->> 'first_name'), ''),
+        profile.first_name
+    ),
+    second_name = coalesce(
+        nullif(pg_catalog.btrim(auth_user.raw_user_meta_data ->> 'second_name'), ''),
+        profile.second_name
+    ),
+    bio = coalesce(
+        nullif(pg_catalog.btrim(auth_user.raw_user_meta_data ->> 'bio'), ''),
+        profile.bio
+    ),
+    area_of_expertise = coalesce(
+        nullif(pg_catalog.btrim(auth_user.raw_user_meta_data ->> 'area_of_expertise'), ''),
+        profile.area_of_expertise
+    ),
+    academic_credentials = coalesce(
+        nullif(pg_catalog.btrim(auth_user.raw_user_meta_data ->> 'academic_credentials'), ''),
+        profile.academic_credentials
+    )
+from auth.users auth_user
+where auth_user.id = profile.id
+  and pg_catalog.lower(profile.role) = 'tutor';
+
+create or replace function public.update_own_tutor_profile(p_profile jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_profile public.users%rowtype;
+    v_key text;
+    v_value text;
+begin
+    if v_user_id is null or not exists (
+        select 1
+        from public.users profile
+        where profile.id = v_user_id
+          and pg_catalog.lower(profile.role) = 'tutor'
+    ) then
+        raise exception 'Tutor role required' using errcode = '42501';
+    end if;
+    if p_profile is null
+       or pg_catalog.jsonb_typeof(p_profile) is distinct from 'object' then
+        raise exception 'Tutor profile must be a JSON object'
+            using errcode = '22023';
+    end if;
+    if not (p_profile ?| array[
+           'first_name', 'second_name', 'bio', 'area_of_expertise',
+           'academic_credentials', 'cv_url'
+       ])
+       or exists (
+           select 1
+           from pg_catalog.jsonb_object_keys(p_profile) supplied(key)
+           where supplied.key not in (
+               'first_name', 'second_name', 'bio', 'area_of_expertise',
+               'academic_credentials', 'cv_url'
+           )
+       ) then
+        raise exception 'Unsupported tutor profile fields' using errcode = '22023';
+    end if;
+
+    for v_key, v_value in
+        select supplied.key, supplied.value #>> '{}'
+        from pg_catalog.jsonb_each(p_profile) supplied(key, value)
+    loop
+        if pg_catalog.jsonb_typeof(p_profile -> v_key) is distinct from 'string' then
+            raise exception 'Tutor profile fields must be strings'
+                using errcode = '22023';
+        end if;
+        if pg_catalog.length(v_value) > (case v_key
+            when 'first_name' then 100
+            when 'second_name' then 100
+            when 'bio' then 5000
+            when 'area_of_expertise' then 2000
+            when 'academic_credentials' then 4000
+            when 'cv_url' then 2048
+        end) then
+            raise exception 'Tutor profile field exceeds its maximum length'
+                using errcode = '22023';
+        end if;
+        if v_key = 'cv_url' and v_value <> ''
+           and v_value !~ '^https://[^[:space:]]+$' then
+            raise exception 'CV URL must use HTTPS' using errcode = '22023';
+        end if;
+    end loop;
+
+    update public.users profile
+    set first_name = case when p_profile ? 'first_name'
+            then pg_catalog.btrim(p_profile ->> 'first_name') else profile.first_name end,
+        second_name = case when p_profile ? 'second_name'
+            then pg_catalog.btrim(p_profile ->> 'second_name') else profile.second_name end,
+        bio = case when p_profile ? 'bio'
+            then pg_catalog.btrim(p_profile ->> 'bio') else profile.bio end,
+        area_of_expertise = case when p_profile ? 'area_of_expertise'
+            then pg_catalog.btrim(p_profile ->> 'area_of_expertise')
+            else profile.area_of_expertise end,
+        academic_credentials = case when p_profile ? 'academic_credentials'
+            then pg_catalog.btrim(p_profile ->> 'academic_credentials')
+            else profile.academic_credentials end,
+        cv_url = case when p_profile ? 'cv_url'
+            then nullif(pg_catalog.btrim(p_profile ->> 'cv_url'), '')
+            else profile.cv_url end,
+        updated_at = pg_catalog.now()
+    where profile.id = v_user_id
+    returning * into v_profile;
+
+    return pg_catalog.jsonb_build_object(
+        'id', v_profile.id,
+        'first_name', v_profile.first_name,
+        'second_name', v_profile.second_name,
+        'bio', v_profile.bio,
+        'area_of_expertise', v_profile.area_of_expertise,
+        'academic_credentials', v_profile.academic_credentials,
+        'cv_url', v_profile.cv_url
+    );
+end;
+$$;
+
+revoke all on function public.update_own_tutor_profile(jsonb)
+    from public, anon, authenticated;
+grant execute on function public.update_own_tutor_profile(jsonb)
+    to authenticated;
+
+create or replace function public.get_current_lms_profile()
+returns jsonb
+language sql
+stable
+security invoker
+set search_path = ''
+as $$
+    select pg_catalog.jsonb_build_object(
+        'id', profile.id,
+        'first_name', profile.first_name,
+        'second_name', profile.second_name,
+        'email', profile.email,
+        'phone', profile.phone,
+        'country', profile.country,
+        'socials', profile.socials,
+        'role', profile.role,
+        'avatar', profile.avatar,
+        'bio', profile.bio,
+        'area_of_expertise', profile.area_of_expertise,
+        'academic_credentials', profile.academic_credentials,
+        'cv_url', profile.cv_url,
+        'admin_signup_status', profile.admin_signup_status
+    )
+    from public.users profile
+    where profile.id = (select auth.uid());
+$$;
+
+revoke all on function public.get_current_lms_profile()
+    from public, anon, authenticated;
+grant execute on function public.get_current_lms_profile()
+    to authenticated;
+
+drop function if exists public.get_public_course_instructor(uuid);
+create function public.get_public_course_instructor(p_course_id uuid)
+returns table (
+    id uuid,
+    first_name text,
+    second_name text,
+    full_name text,
+    avatar varchar,
+    country text,
+    socials jsonb,
+    bio text,
+    area_of_expertise text,
+    academic_credentials text
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select
+        profile.id,
+        profile.first_name,
+        profile.second_name,
+        nullif(pg_catalog.btrim(
+            pg_catalog.concat_ws(' ', profile.first_name, profile.second_name)
+        ), ''),
+        profile.avatar,
+        profile.country,
+        profile.socials,
+        profile.bio,
+        profile.area_of_expertise,
+        profile.academic_credentials
+    from public.course course
+    join public.users profile on profile.id = course.instructor_id
+    where course.id = p_course_id
+      and course.status = 'Published';
+$$;
+
+revoke all on function public.get_public_course_instructor(uuid)
+    from public, anon, authenticated;
+grant execute on function public.get_public_course_instructor(uuid)
+    to anon, authenticated;
+
+create function public.get_public_course_instructor_profiles(p_course_ids uuid[])
+returns table (
+    course_id uuid,
+    id uuid,
+    first_name text,
+    second_name text,
+    full_name text
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select
+        course.id,
+        profile.id,
+        profile.first_name,
+        profile.second_name,
+        nullif(pg_catalog.btrim(
+            pg_catalog.concat_ws(' ', profile.first_name, profile.second_name)
+        ), '')
+    from public.course course
+    join public.users profile on profile.id = course.instructor_id
+    where course.id = any(p_course_ids)
+      and course.status = 'Published';
+$$;
+
+revoke all on function public.get_public_course_instructor_profiles(uuid[])
+    from public, anon, authenticated;
+grant execute on function public.get_public_course_instructor_profiles(uuid[])
+    to anon, authenticated;
+
+insert into storage.buckets (
+    id, name, public, file_size_limit, allowed_mime_types
+)
+values (
+    'Tutor_CVs',
+    'Tutor_CVs',
+    false,
+    10485760,
+    array['application/pdf']
+)
+on conflict (id) do nothing;
+
+drop policy if exists "Tutors upload own CVs" on storage.objects;
+create policy "Tutors upload own CVs"
+on storage.objects for insert to authenticated
+with check (
+    bucket_id = 'Tutor_CVs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+    and exists (
+        select 1
+        from public.users profile
+        where profile.id = (select auth.uid())
+          and pg_catalog.lower(profile.role) = 'tutor'
+    )
+);
+
+drop policy if exists "Tutors delete own CVs" on storage.objects;
+create policy "Tutors delete own CVs"
+on storage.objects for delete to authenticated
+using (
+    bucket_id = 'Tutor_CVs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+    and exists (
+        select 1
+        from public.users profile
+        where profile.id = (select auth.uid())
+          and pg_catalog.lower(profile.role) = 'tutor'
+    )
+);
+-- <<< END 20261229010000_course_language_tutor_profiles.sql
+
+-- >>> BEGIN 20261229020000_tutor_cv_privacy_remediation.sql
+insert into storage.buckets (
+    id, name, public, file_size_limit, allowed_mime_types
+)
+values (
+    'Tutor_CVs',
+    'Tutor_CVs',
+    false,
+    10485760,
+    array['application/pdf']
+)
+on conflict (id) do nothing;
+
+drop policy if exists "Tutors read own CVs" on storage.objects;
+create policy "Tutors read own CVs"
+on storage.objects for select to authenticated
+using (
+    bucket_id = 'Tutor_CVs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+    and exists (
+        select 1
+        from public.users profile
+        where profile.id = (select auth.uid())
+          and pg_catalog.lower(profile.role) = 'tutor'
+    )
+);
+
+drop policy if exists "Admins read tutor CVs" on storage.objects;
+create policy "Admins read tutor CVs"
+on storage.objects for select to authenticated
+using (
+    bucket_id = 'Tutor_CVs'
+    and exists (
+        select 1
+        from public.users profile
+        where profile.id = (select auth.uid())
+          and pg_catalog.lower(profile.role) = 'admin'
+    )
+);
+
+create or replace function public.set_own_tutor_cv(p_cv_reference text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_reference text := pg_catalog.nullif(pg_catalog.btrim(coalesce(p_cv_reference, '')), '');
+    v_profile public.users%rowtype;
+begin
+    if v_user_id is null or not exists (
+        select 1
+        from public.users profile
+        where profile.id = v_user_id
+          and pg_catalog.lower(profile.role) = 'tutor'
+    ) then
+        raise exception 'Tutor role required' using errcode = '42501';
+    end if;
+    if v_reference is not null then
+        if pg_catalog.length(v_reference) > 2048 then
+            raise exception 'CV reference exceeds its maximum length' using errcode = '22023';
+        end if;
+        if v_reference like 'https://%' then
+            if v_reference !~ '^https://[^[:space:]?#]+[^[:space:]?#]*$' then
+                raise exception 'Invalid external CV URL' using errcode = '22023';
+            end if;
+        elsif v_reference !~ ('^' || v_user_id::text || '/[0-9a-f]{32}\.pdf$') then
+            raise exception 'Invalid tutor CV storage path' using errcode = '22023';
+        end if;
+    end if;
+    update public.users profile
+    set cv_url = v_reference,
+        updated_at = pg_catalog.now()
+    where profile.id = v_user_id
+    returning * into v_profile;
+    return pg_catalog.jsonb_build_object(
+        'id', v_profile.id,
+        'cv_url', v_profile.cv_url
+    );
+end;
+$$;
+
+revoke all on function public.set_own_tutor_cv(text)
+    from public, anon, authenticated;
+grant execute on function public.set_own_tutor_cv(text)
+    to authenticated;
+-- <<< END 20261229020000_tutor_cv_privacy_remediation.sql
