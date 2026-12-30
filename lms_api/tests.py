@@ -654,6 +654,18 @@ class LmsApiTests(TestCase):
             response.json()['endpoints'],
         )
         self.assertIn(
+            {'method': 'POST', 'path': '/api/errors/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'GET', 'path': '/api/admin/error-reports/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
+            {'method': 'PATCH', 'path': '/api/admin/error-reports/{report_id}/'},
+            response.json()['endpoints'],
+        )
+        self.assertIn(
             {'method': 'GET', 'path': '/api/admin/signup-requests/'},
             response.json()['endpoints'],
         )
@@ -693,6 +705,148 @@ class LmsApiTests(TestCase):
             {'method': 'GET', 'path': '/api/tutor/students/'},
             response.json()['endpoints'],
         )
+
+    @patch('lms_api.views._authenticated_user')
+    def test_client_error_report_requires_explicit_valid_payload(self, authenticated_user):
+        user_id = str(uuid4())
+        client = MagicMock()
+        client.table.return_value.insert.return_value.execute.return_value.data = [{
+            'id': str(uuid4()),
+            'application': 'student',
+        }]
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+
+        response = self.client.post(
+            '/api/errors/',
+            data={
+                'application': 'student',
+                'message': 'Request failed: Bearer eyJabcdefghijk.abcdefghijk.abcdefghijk',
+                'stack': 'at load (app.js:1:2)',
+                'pathname': '/student/dashboard',
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        client.table.assert_called_once_with('client_error_reports')
+        client.table.return_value.insert.assert_called_once_with({
+            'user_id': user_id,
+            'application': 'student',
+            'message': 'Request failed: Bearer [redacted]',
+            'stack': 'at load (app.js:1:2)',
+            'pathname': '/student/dashboard',
+        })
+
+        invalid = self.client.post(
+            '/api/errors/',
+            data={
+                'application': 'student',
+                'message': 'Failure',
+                'pathname': '/student/dashboard?token=secret',
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+    @patch('lms_api.views._authenticated_user')
+    def test_admin_error_reports_are_admin_only(self, authenticated_user):
+        client = MagicMock()
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
+
+        forbidden = self.client.get(
+            '/api/admin/error-reports/',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(forbidden.status_code, 403)
+        client.table.assert_not_called()
+
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Admin'})
+        client.table.return_value.select.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+        allowed = self.client.get(
+            '/api/admin/error-reports/',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.json(), {'results': []})
+
+    @patch('lms_api.views._authenticated_user')
+    def test_admin_can_update_error_report_status(self, authenticated_user):
+        report_id = str(uuid4())
+        report = {
+            'id': report_id,
+            'status': 'resolved',
+            'application': 'student',
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = {'report': report}
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Admin'},
+        )
+
+        response = self.client.patch(
+            f'/api/admin/error-reports/{report_id}/',
+            data={'status': 'resolved'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'report': report})
+        client.rpc.assert_called_once_with(
+            'update_admin_client_error_report_status',
+            {'p_report_id': report_id, 'p_status': 'resolved'},
+        )
+
+    @patch('lms_api.views._authenticated_user')
+    def test_admin_error_report_status_rejects_invalid_values(self, authenticated_user):
+        client = MagicMock()
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Admin'},
+        )
+
+        response = self.client.patch(
+            f'/api/admin/error-reports/{uuid4()}/',
+            data={'status': 'ignored'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        client.rpc.assert_not_called()
+
+    @patch('lms_api.views._public_course_rating_notes', return_value=[])
+    @patch('lms_api.views._attach_course_rating_summaries')
+    @patch('lms_api.views.get_supabase_client')
+    def test_public_course_detail_accepts_a_course_slug(
+        self,
+        get_client,
+        attach_ratings,
+        get_rating_notes,
+    ):
+        course_id = str(uuid4())
+        slug = 'certificate-in-microsoft-word-applications'
+        course = {'id': course_id, 'slug': slug, 'status': 'Published'}
+        client = MagicMock()
+        query = client.table.return_value.select.return_value
+        query.eq.return_value = query
+        query.maybe_single.return_value.execute.return_value.data = course
+        get_client.return_value = client
+        attach_ratings.side_effect = lambda _client, rows: rows
+
+        response = self.client.get(f'/api/courses/{slug}/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'course': {**course, 'rating_notes': []}})
+        self.assertEqual(
+            [call.args for call in query.eq.call_args_list],
+            [('slug', slug), ('status', 'Published')],
+        )
+        get_rating_notes.assert_called_once_with(client, course_id)
 
     @patch('lms_api.workflow_views._client')
     def test_learning_paths_list_includes_published_courses_only(self, get_client):
@@ -1230,6 +1384,62 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json(), {'error': 'A Supabase access token is required.'})
 
+    @patch('lms_api.views._authenticated_user')
+    def test_profile_patch_updates_own_profile_through_rpc(self, authenticated_user):
+        profile_id = str(uuid4())
+        updated_profile = {
+            'id': profile_id,
+            'first_name': 'Ada',
+            'second_name': 'Lovelace',
+            'website': 'https://example.com',
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = updated_profile
+        authenticated_user.return_value = (client, {'id': profile_id, 'role': 'Admin'})
+
+        response = self.client.patch(
+            '/api/me/',
+            data={
+                'first_name': ' Ada ',
+                'last_name': ' Lovelace ',
+                'website': 'https://example.com',
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'profile': updated_profile})
+        client.rpc.assert_called_once_with(
+            'update_own_lms_profile',
+            {
+                'p_profile': {
+                    'first_name': 'Ada',
+                    'second_name': 'Lovelace',
+                    'website': 'https://example.com',
+                },
+            },
+        )
+
+    @patch('lms_api.views._authenticated_user')
+    def test_profile_patch_rejects_unsupported_fields(self, authenticated_user):
+        client = MagicMock()
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Admin'},
+        )
+
+        response = self.client.patch(
+            '/api/me/',
+            data={'role': 'student'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('Unsupported profile fields', response.json()['error'])
+        client.rpc.assert_not_called()
+
     @patch('lms_api.workflow_views._authenticated_client')
     def test_lesson_completion_uses_single_authorized_database_operation(
         self,
@@ -1254,6 +1464,138 @@ class LmsApiTests(TestCase):
             'complete_lms_lesson',
             {'p_lesson_id': lesson_id},
         )
+        client.table.assert_not_called()
+
+    @patch('lms_api.workflow_views._update')
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_lesson')
+    @patch('lms_api.workflow_views._client')
+    def test_course_staff_can_toggle_lesson_comments(
+        self,
+        get_client,
+        course_for_lesson,
+        authenticated_user,
+        require_course_staff,
+        update,
+    ):
+        lesson_id, course_id, module_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        course_for_lesson.return_value = (course_id, module_id)
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        update.return_value = {'id': lesson_id, 'comments_enabled': True}
+
+        invalid_response = self.client.patch(
+            f'/api/lessons/{lesson_id}/',
+            data={'comments_enabled': 'true'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+        self.assertEqual(invalid_response.status_code, 400)
+        self.assertEqual(
+            invalid_response.json(),
+            {'error': 'comments_enabled must be a boolean.'},
+        )
+        update.assert_not_called()
+
+        response = self.client.patch(
+            f'/api/lessons/{lesson_id}/',
+            data={'comments_enabled': True},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'lesson': update.return_value})
+        update.assert_called_once_with(
+            client,
+            'lesson',
+            lesson_id,
+            {'comments_enabled': True},
+            'id,title,position,type,notes,module_id,content_url,xp_value,comments_enabled',
+        )
+
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._require_course_learner')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._client')
+    def test_lesson_comments_cannot_be_posted_when_disabled(
+        self,
+        get_client,
+        get_one,
+        course_for_module,
+        authenticated_user,
+        require_course_learner,
+        insert,
+    ):
+        lesson_id, course_id, module_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        get_one.return_value = {
+            'id': lesson_id,
+            'module_id': module_id,
+            'comments_enabled': False,
+        }
+        course_for_module.return_value = course_id
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Student'},
+        )
+
+        response = self.client.post(
+            f'/api/lessons/{lesson_id}/comments/',
+            data={'description': 'A question about this lesson.'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.json(),
+            {'error': 'Comments are not enabled for this lesson.'},
+        )
+        require_course_learner.assert_called_once_with(
+            client,
+            authenticated_user.return_value[1],
+            course_id,
+        )
+        insert.assert_not_called()
+
+    @patch('lms_api.workflow_views._authorize_course_read')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._client')
+    def test_disabled_lesson_comments_are_not_returned(
+        self,
+        get_client,
+        get_one,
+        course_for_module,
+        authorize_course_read,
+    ):
+        lesson_id, course_id, module_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        get_one.return_value = {
+            'id': lesson_id,
+            'module_id': module_id,
+            'comments_enabled': False,
+        }
+        course_for_module.return_value = course_id
+
+        response = self.client.get(
+            f'/api/lessons/{lesson_id}/comments/',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'results': []})
+        authorize_course_read.assert_called_once()
         client.table.assert_not_called()
 
     @patch('lms_api.workflow_views._authenticated_user')
@@ -3551,6 +3893,34 @@ class LmsApiTests(TestCase):
 
         self.assertEqual(response.status_code, 400)
         client.rpc.assert_not_called()
+
+    @patch('lms_api.workflow_views._authenticated_client')
+    def test_admin_audit_log_can_filter_error_report_changes(self, authenticated_client):
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = {
+            'total': 0,
+            'limit': 50,
+            'offset': 0,
+            'results': [],
+        }
+        authenticated_client.return_value = client
+
+        response = self.client.get(
+            '/api/admin/audit-logs/?entity_type=client_error_reports',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        client.rpc.assert_called_once_with(
+            'get_admin_audit_logs',
+            {
+                'p_limit': 50,
+                'p_offset': 0,
+                'p_action': None,
+                'p_entity_type': 'client_error_reports',
+            },
+            get=True,
+        )
 
     @patch('lms_api.workflow_views._authenticated_client')
     def test_admin_analytics_endpoints_reject_bad_limits_and_non_admins(

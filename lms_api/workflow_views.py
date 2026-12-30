@@ -32,7 +32,7 @@ from .supabase_client import get_supabase_client
 
 MODULE_FIELDS = 'id,title,description,position,course_id,created_at,updated_at'
 LESSON_FIELDS = (
-    'id,title,position,type,notes,module_id,content_url,xp_value'
+    'id,title,position,type,notes,module_id,content_url,xp_value,comments_enabled'
 )
 QUIZ_FIELDS = (
     'id,title,objectives,lesson_id,xp_value,duration_minutes,created_at,updated_at'
@@ -882,7 +882,10 @@ def module_lessons(request: HttpRequest, module_id: str):
     _require_course_staff(client, profile, course_id)
     payload = _allowed(
         _json_body(request),
-        {'title', 'position', 'type', 'notes', 'content_url', 'xp_value', 'module_id'},
+        {
+            'title', 'position', 'type', 'notes', 'content_url', 'xp_value',
+            'comments_enabled', 'module_id',
+        },
         'lesson',
     )
     for field in ('title', 'type'):
@@ -891,6 +894,9 @@ def module_lessons(request: HttpRequest, module_id: str):
         raise ApiProblem(400, 'type must be Video, Audio, Text, Pdf, PPT, or Word.')
     _integer(payload, 'position', required=True)
     _integer(payload, 'xp_value')
+    comments_enabled = payload.get('comments_enabled', False)
+    if not isinstance(comments_enabled, bool):
+        raise ApiProblem(400, 'comments_enabled must be a boolean.')
     notes = payload.get('notes', {})
     if not isinstance(notes, dict):
         raise ApiProblem(400, 'notes must be a JSON object.')
@@ -905,6 +911,7 @@ def module_lessons(request: HttpRequest, module_id: str):
         'module_id': module_id,
         'content_url': content_url,
         'xp_value': payload.get('xp_value', 0),
+        'comments_enabled': comments_enabled,
     }
     return JsonResponse({'lesson': _insert(client, 'lesson', record, LESSON_FIELDS)}, status=201)
 
@@ -925,7 +932,10 @@ def lesson_detail(request: HttpRequest, lesson_id: str):
         return JsonResponse({'deleted': True})
     payload = _allowed(
         _json_body(request),
-        {'title', 'position', 'type', 'notes', 'content_url', 'xp_value'},
+        {
+            'title', 'position', 'type', 'notes', 'content_url', 'xp_value',
+            'comments_enabled',
+        },
         'lesson',
     )
     if not payload:
@@ -933,6 +943,8 @@ def lesson_detail(request: HttpRequest, lesson_id: str):
     _text(payload, 'title')
     _integer(payload, 'position')
     _integer(payload, 'xp_value')
+    if 'comments_enabled' in payload and not isinstance(payload['comments_enabled'], bool):
+        raise ApiProblem(400, 'comments_enabled must be a boolean.')
     if 'module_id' in payload:
         payload['module_id'] = _uuid(payload['module_id'], 'module_id')
         target_course_id = _course_for_module(client, payload['module_id'])
@@ -1705,9 +1717,19 @@ def post_detail(request: HttpRequest, post_id: str):
 def lesson_comments(request: HttpRequest, lesson_id: str):
     lesson_id = _uuid(lesson_id, 'lesson_id')
     client = _client(request)
-    course_id, _ = _course_for_lesson(client, lesson_id)
+    lesson = _get_one(
+        client,
+        'lesson',
+        'id,module_id,comments_enabled',
+        id=lesson_id,
+    )
+    if not lesson:
+        raise ApiProblem(404, 'Lesson not found.')
+    course_id = _course_for_module(client, lesson['module_id'])
     if request.method == 'GET':
         _authorize_course_read(client, request, course_id)
+        if not lesson.get('comments_enabled'):
+            return JsonResponse({'results': []})
         rows = _all_rows(
             client.table('comments')
             .select(COMMENT_FIELDS)
@@ -1718,6 +1740,8 @@ def lesson_comments(request: HttpRequest, lesson_id: str):
         return JsonResponse({'results': rows})
     client, profile = _authenticated_user(request)
     _require_course_learner(client, profile, course_id)
+    if not lesson.get('comments_enabled'):
+        raise ApiProblem(403, 'Comments are not enabled for this lesson.')
     payload = _allowed(_json_body(request), {'description', 'upload_url'}, 'comment')
     _text(payload, 'description', required=True)
     upload_url = payload.get('upload_url')
@@ -2455,6 +2479,7 @@ def admin_audit_logs(request: HttpRequest):
         'posts',
         'comments',
         'certificate',
+        'client_error_reports',
         'lms_xp_settings',
         'lms_payment_settings',
     }

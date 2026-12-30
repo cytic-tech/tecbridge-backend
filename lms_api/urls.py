@@ -16,6 +16,17 @@ urlpatterns = [
     path('me/tutor-profile/', views.tutor_profile, name='api-tutor-profile'),
     path('me/tutor-cv/', workflow_views.tutor_cv, name='api-tutor-cv'),
     path('admin/users/', views.admin_users, name='api-admin-users'),
+    path('errors/', views.client_error_reports, name='api-client-error-reports'),
+    path(
+        'admin/error-reports/',
+        views.admin_client_error_reports,
+        name='api-admin-client-error-reports',
+    ),
+    path(
+        'admin/error-reports/<str:report_id>/',
+        views.admin_client_error_report_status,
+        name='api-admin-client-error-report-status',
+    ),
     path('admin/users/<str:user_id>/role/', views.admin_user_role, name='api-admin-user-role'),
     path('admin/signup-requests/', views.admin_signup_requests, name='api-admin-signup-requests'),
     path(

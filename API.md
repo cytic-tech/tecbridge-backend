@@ -664,7 +664,7 @@ Invoke-RestMethod -Method Post `
   -Body $body
 ```
 
-For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Tutor submissions enter `Pending Approval`; only an Admin review decision can publish them. Course language defaults to English. Apply the relevant unapplied migrations, including `20261229010000_course_language_tutor_profiles.sql` and `20261229040000_course_review_lifecycle.sql`.
+For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Tutor submissions enter `Pending Approval`; only an Admin review decision can publish them. Course language defaults to English. Apply the relevant unapplied migrations, including `20261229010000_course_language_tutor_profiles.sql`, `20261229040000_course_review_lifecycle.sql`, and `20261230150000_lesson_comments_enabled.sql`.
 
 ### Certificate branding
 
@@ -719,7 +719,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/discussions/{discussion_id}/` | GET, PATCH, DELETE | Discussion author or course staff can edit/delete. |
 | `/discussions/{discussion_id}/posts/` | GET, POST | Enrolled students, course staff, and Tutors learning from published courses can read and post replies. |
 | `/posts/{post_id}/` | PATCH, DELETE | Post author or course staff can edit/delete. |
-| `/lessons/{lesson_id}/comments/` | GET, POST | Course participants read; enrolled learners comment. |
+| `/lessons/{lesson_id}/comments/` | GET, POST | Course participants read; enrolled learners comment when course staff enable comments for the lesson. |
 | `/comments/{comment_id}/` | PATCH, DELETE | Comment author or course staff can edit/delete. |
 | `/certificates/` | GET, POST | Students list their own; staff list and manually issue certificates. |
 | `/certificates/{certificate_id}/download-access/` | GET | Student verifies own certificate access; free courses require completed certificate payment, paid courses include access. |
@@ -779,7 +779,7 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `POST /courses/{id}/forum/` (course staff) | Empty body only | `forum`: `id`, `course_id`, `created_at`, `updated_at` |
 | `POST /forums/{id}/discussions/` (participant) | `title` required | `discussion`: `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by` |
 | `POST /discussions/{id}/posts/` (participant) | `body` required; optional `parent_id` UUID/null (must be a post in this discussion) | `post`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |
-| `POST /lessons/{id}/comments/` (enrolled learner) | `description` required; optional `upload_url` non-empty string/null (max 2048 chars) | `comment`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
+| `POST /lessons/{id}/comments/` (enrolled learner) | Comments must be enabled for the lesson; `description` required; optional `upload_url` non-empty string/null (max 2048 chars) | `comment`: `id`, `description`, `user_id`, `lesson_id`, `upload_url`, `created_at`, `updated_at` |
 | `POST /certificates/` (course staff) | `course_id`, `user_id` UUIDs required | `certificate`: `id`, `course_id`, `user_id`, `issued_at` |
 | `GET /certificates/{certificate_id}/verify/` (public) | `certificate_id` UUID | `valid: true` and certificate ID, recipient name, course title, and issue time; unknown IDs return `404` |
 | `GET /certificates/{certificate_id}/qr/` (public) | `certificate_id` UUID | SVG QR code linking to the public verification endpoint; unknown IDs return `404` |
@@ -815,7 +815,7 @@ The endpoint limits are intentional: course list 50; modules 100; lessons 200; q
 | `PATCH /me/tutor-profile/` | Tutor-only; updates own name, biography, areas of expertise, academic credentials, or HTTPS CV URL. |
 | `GET /enrollments/` | `results[]`: `id`, `user_id`, `course_id`, `status`, `starts_at`, `attempt_number`, `weekly_plan` (released weeks), `weekly_plan_total_weeks`, `completed_task_ids`, `original_deadline_at`, `expires_at`, `completion_timing`, `completion_duration_days` |
 | `GET /modules/{id}/`, module list | `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`; detail wrapper is `module` |
-| `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`; detail wrapper is `lesson` |
+| `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`, `comments_enabled`; detail wrapper is `lesson` |
 | `GET /quizzes/{id}/`, quiz list | `id`, `title`, `objectives`, `lesson_id`, `xp_value`, `duration_minutes`, `created_at`, `updated_at`; detail wrapper is `quiz` |
 | `GET /assignments/{id}/`, assignment list | `id`, `title`, `questions`, `module_id`, `total_score`; detail wrapper is `assignment` |
 | `GET /courses/{id}/forum/` | `forum`: `id`, `course_id`, `created_at`, `updated_at`; returns `null` if no forum exists |

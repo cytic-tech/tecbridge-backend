@@ -9005,3 +9005,962 @@ revoke all on function public.set_own_tutor_cv(text)
 grant execute on function public.set_own_tutor_cv(text)
     to authenticated;
 -- <<< END 20261229020000_tutor_cv_privacy_remediation.sql
+
+-- >>> BEGIN 20261229030000_unique_course_student_counts.sql
+-- Count each student once per course across repeated enrollment attempts.
+
+create or replace function public.get_course_language_options()
+returns table (language text)
+language sql
+immutable
+security invoker
+set search_path = ''
+as $$
+    select option.language
+    from (values
+        ('English', 1),
+        ('French', 2),
+        ('Kiswahili', 3),
+        ('Luganda', 4),
+        ('Arabic', 5),
+        ('Spanish', 6),
+        ('Portuguese', 7)
+    ) as option(language, position)
+    order by option.position;
+$$;
+
+revoke all on function public.get_course_language_options()
+    from public, anon, authenticated;
+grant execute on function public.get_course_language_options()
+    to anon, authenticated;
+
+create or replace function public.get_tutor_lms_analytics()
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_role text;
+    v_result jsonb;
+begin
+    select pg_catalog.lower(profile.role)
+    into v_role
+    from public.users profile
+    where profile.id = v_user_id;
+
+    if v_user_id is null or v_role not in ('tutor', 'admin') then
+        raise exception 'Tutor or Admin role required' using errcode = '42501';
+    end if;
+
+    with managed_courses as (
+        select course.id, course.title, course.slug, course.instructor_id,
+               course.status, course.created_at
+        from public.course course
+        where v_role = 'admin' or course.instructor_id = v_user_id
+    ),
+    ranked_enrollments as (
+        select enrollment.user_id, enrollment.course_id,
+               pg_catalog.row_number() over (
+                   partition by enrollment.user_id, enrollment.course_id
+                   order by enrollment.attempt_number desc, enrollment.created_at desc
+               ) attempt_rank
+        from public.enrollment enrollment
+        join managed_courses course on course.id = enrollment.course_id
+    ),
+    latest_enrollments as (
+        select user_id, course_id
+        from ranked_enrollments
+        where attempt_rank = 1
+    ),
+    course_lesson_counts as (
+        select course.id course_id,
+               pg_catalog.count(lesson.id)::integer lesson_count
+        from managed_courses course
+        left join public.module module on module.course_id = course.id
+        left join public.lesson lesson on lesson.module_id = module.id
+        group by course.id
+    ),
+    learner_progress as (
+        select enrollment.course_id, enrollment.user_id,
+               lesson_counts.lesson_count,
+               pg_catalog.count(lesson.id) filter (
+                   where lesson_progress.completed_at is not null
+               )::integer completed_lessons
+        from latest_enrollments enrollment
+        join course_lesson_counts lesson_counts
+          on lesson_counts.course_id = enrollment.course_id
+        left join public.module module on module.course_id = enrollment.course_id
+        left join public.lesson lesson on lesson.module_id = module.id
+        left join public.lesson_progress lesson_progress
+          on lesson_progress.lesson_id = lesson.id
+         and lesson_progress.user_id = enrollment.user_id
+        group by enrollment.course_id, enrollment.user_id, lesson_counts.lesson_count
+    ),
+    metrics as (
+        select course.id, course.title, course.slug, course.instructor_id,
+               course.status, course.created_at,
+               pg_catalog.count(learner_progress.user_id)::integer students_enrolled,
+               pg_catalog.count(learner_progress.user_id) filter (
+                   where learner_progress.lesson_count > 0
+                     and learner_progress.completed_lessons = learner_progress.lesson_count
+               )::integer students_completed,
+               coalesce(pg_catalog.avg(
+                   case
+                       when learner_progress.lesson_count = 0 then 0
+                       else learner_progress.completed_lessons * 100.0
+                            / learner_progress.lesson_count
+                   end
+               ), 0) average_progress_percent
+        from managed_courses course
+        left join learner_progress on learner_progress.course_id = course.id
+        group by course.id, course.title, course.slug, course.instructor_id,
+                 course.status, course.created_at
+    )
+    select pg_catalog.jsonb_build_object(
+        'courses_managed',
+        (select pg_catalog.count(*) from managed_courses),
+        'students_enrolled',
+        (select pg_catalog.count(distinct user_id) from latest_enrollments),
+        'course_metrics',
+        coalesce(
+            pg_catalog.jsonb_agg(
+                pg_catalog.jsonb_build_object(
+                    'course', pg_catalog.jsonb_build_object(
+                        'id', id, 'title', title, 'slug', slug,
+                        'instructor_id', instructor_id, 'status', status
+                    ),
+                    'students_enrolled', students_enrolled,
+                    'students_completed', students_completed,
+                    'average_progress_percent',
+                    pg_catalog.round(average_progress_percent::numeric, 2)
+                )
+                order by created_at desc
+            ),
+            '[]'::jsonb
+        )
+    )
+    into v_result
+    from metrics;
+    return v_result;
+end;
+$$;
+
+revoke all on function public.get_tutor_lms_analytics()
+    from public, anon, authenticated;
+grant execute on function public.get_tutor_lms_analytics()
+    to authenticated;
+
+create or replace function public.get_tutor_student_enrollments()
+returns table (
+    id uuid,
+    user_id uuid,
+    course_id uuid,
+    created_at timestamptz,
+    avatar varchar,
+    first_name text,
+    second_name text,
+    email text,
+    course_title text,
+    progress integer
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select
+        enrollment.id,
+        enrollment.user_id,
+        enrollment.course_id,
+        enrollment.created_at,
+        student.avatar,
+        student.first_name,
+        student.second_name,
+        student.email,
+        course.title,
+        coalesce(progress.percent_complete, 0)::integer
+    from (
+        select distinct on (e.user_id, e.course_id) e.*
+        from public.enrollment e
+        order by e.user_id, e.course_id, e.attempt_number desc, e.created_at desc
+    ) enrollment
+    join public.course course on course.id = enrollment.course_id
+    join public.users student on student.id = enrollment.user_id
+    cross join public.users caller
+    left join lateral (
+        select case
+            when pg_catalog.count(lesson.id) = 0 then 0
+            else pg_catalog.floor(
+                pg_catalog.count(lesson.id) filter (
+                    where lesson_progress.completed_at is not null
+                ) * 100.0 / pg_catalog.count(lesson.id)
+            )
+        end percent_complete
+        from public.module module
+        join public.lesson lesson on lesson.module_id = module.id
+        left join public.lesson_progress lesson_progress
+          on lesson_progress.lesson_id = lesson.id
+         and lesson_progress.user_id = enrollment.user_id
+        where module.course_id = enrollment.course_id
+    ) progress on true
+    where caller.id = (select auth.uid())
+      and (
+          pg_catalog.lower(caller.role) = 'admin'
+          or (
+              pg_catalog.lower(caller.role) = 'tutor'
+              and course.instructor_id = (select auth.uid())
+          )
+      )
+    order by enrollment.created_at desc;
+$$;
+
+revoke all on function public.get_tutor_student_enrollments()
+    from public, anon, authenticated;
+grant execute on function public.get_tutor_student_enrollments()
+    to authenticated;
+
+create or replace function public.get_admin_lms_tutor_report(
+    p_limit integer default 100,
+    p_offset integer default 0
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+    v_caller_id uuid := (select auth.uid());
+    v_total bigint;
+    v_results jsonb;
+begin
+    if v_caller_id is null or not exists (
+        select 1 from public.users u
+        where u.id = v_caller_id and pg_catalog.lower(u.role) = 'admin'
+    ) then
+        raise exception 'Admin role required' using errcode = '42501';
+    end if;
+    if p_limit is null or p_limit < 1 or p_limit > 500
+       or p_offset is null or p_offset < 0 or p_offset > 100000 then
+        raise exception 'Invalid report pagination' using errcode = '22023';
+    end if;
+
+    select pg_catalog.count(*) into v_total
+    from public.users u
+    where pg_catalog.lower(u.role) = 'tutor';
+
+    with tutor_courses as (
+        select c.id, c.instructor_id, c.status
+        from public.course c
+        where c.instructor_id is not null
+    ),
+    course_stats as (
+        select tc.instructor_id,
+               pg_catalog.count(*)::integer courses_total,
+               pg_catalog.count(*) filter (
+                   where tc.status = 'Published'
+               )::integer published_courses
+        from tutor_courses tc
+        group by tc.instructor_id
+    ),
+    latest_enrollments as (
+        select ranked.instructor_id, ranked.id, ranked.user_id,
+               ranked.course_id, ranked.completed_at,
+               pg_catalog.row_number() over (
+                   partition by ranked.instructor_id, ranked.user_id, ranked.course_id
+                   order by ranked.attempt_number desc, ranked.created_at desc
+               ) attempt_rank
+        from (
+            select tc.instructor_id, e.*
+            from tutor_courses tc
+            join public.enrollment e on e.course_id = tc.id
+        ) ranked
+    ),
+    enrollment_progress as (
+        select e.instructor_id, e.id enrollment_id, e.user_id, e.completed_at,
+               pg_catalog.count(l.id)::integer lessons_total,
+               pg_catalog.count(l.id) filter (
+                   where lp.completed_at is not null
+               )::integer lessons_completed
+        from latest_enrollments e
+        left join public.module m on m.course_id = e.course_id
+        left join public.lesson l on l.module_id = m.id
+        left join public.lesson_progress lp
+          on lp.lesson_id = l.id and lp.user_id = e.user_id
+        where e.attempt_rank = 1
+        group by e.instructor_id, e.id, e.user_id, e.completed_at
+    ),
+    enrollment_stats as (
+        select ep.instructor_id,
+               pg_catalog.count(*)::integer enrollments_total,
+               pg_catalog.count(distinct ep.user_id)::integer students_enrolled,
+               pg_catalog.count(*) filter (
+                   where ep.completed_at is not null
+               )::integer enrollments_completed,
+               coalesce(pg_catalog.round(pg_catalog.avg(
+                   case when ep.lessons_total > 0 then
+                       100.0 * ep.lessons_completed / ep.lessons_total
+                   else 0 end
+               )::numeric, 2), 0) average_progress_percent
+        from enrollment_progress ep
+        group by ep.instructor_id
+    ),
+    pending_stats as (
+        select tc.instructor_id, pg_catalog.count(*)::integer pending_submissions
+        from tutor_courses tc
+        join public.module m on m.course_id = tc.id
+        join public.assignment_upload submission on submission.module_id = m.id
+        where submission.score is null
+        group by tc.instructor_id
+    ),
+    page as (
+        select u.id, u.first_name, u.second_name, u.email, u.created_at,
+               coalesce(cs.courses_total, 0) courses_total,
+               coalesce(cs.published_courses, 0) published_courses,
+               coalesce(es.enrollments_total, 0) enrollments_total,
+               coalesce(es.students_enrolled, 0) students_enrolled,
+               coalesce(es.enrollments_completed, 0) enrollments_completed,
+               coalesce(es.average_progress_percent, 0) average_progress_percent,
+               coalesce(ps.pending_submissions, 0) pending_submissions
+        from public.users u
+        left join course_stats cs on cs.instructor_id = u.id
+        left join enrollment_stats es on es.instructor_id = u.id
+        left join pending_stats ps on ps.instructor_id = u.id
+        where pg_catalog.lower(u.role) = 'tutor'
+        order by coalesce(cs.courses_total, 0) desc, u.created_at desc, u.id
+        limit p_limit offset p_offset
+    )
+    select coalesce(
+        pg_catalog.jsonb_agg(
+            pg_catalog.jsonb_build_object(
+                'user_id', page.id,
+                'first_name', page.first_name,
+                'second_name', page.second_name,
+                'email', page.email,
+                'created_at', page.created_at,
+                'courses_total', page.courses_total,
+                'published_courses', page.published_courses,
+                'enrollments_total', page.enrollments_total,
+                'students_enrolled', page.students_enrolled,
+                'enrollments_completed', page.enrollments_completed,
+                'average_progress_percent', page.average_progress_percent,
+                'pending_submissions', page.pending_submissions
+            )
+            order by page.courses_total desc, page.created_at desc, page.id
+        ),
+        '[]'::jsonb
+    )
+    into v_results
+    from page;
+
+    return pg_catalog.jsonb_build_object(
+        'total', v_total,
+        'limit', p_limit,
+        'offset', p_offset,
+        'results', v_results
+    );
+end;
+$$;
+
+revoke all on function public.get_admin_lms_tutor_report(integer, integer)
+    from public, anon, authenticated;
+grant execute on function public.get_admin_lms_tutor_report(integer, integer)
+    to authenticated;
+-- <<< END 20261229030000_unique_course_student_counts.sql
+
+-- >>> BEGIN 20261229040000_course_review_lifecycle.sql
+create table if not exists public.course_reviews (
+    id uuid primary key default gen_random_uuid(),
+    course_id uuid not null references public.course (id) on delete cascade,
+    reviewer_id uuid references public.users (id) on delete set null,
+    action text not null check (action in ('submitted', 'approved', 'changes_requested')),
+    rubric jsonb not null default '{}'::jsonb,
+    feedback text,
+    created_at timestamptz not null default now()
+);
+
+create index if not exists course_reviews_course_created_at_idx
+    on public.course_reviews (course_id, created_at desc, id desc);
+
+alter table public.course_reviews enable row level security;
+
+drop policy if exists "Course owners and admins can read review history"
+    on public.course_reviews;
+create policy "Course owners and admins can read review history"
+on public.course_reviews for select to authenticated
+using (
+    exists (
+        select 1
+        from public.course c
+        where c.id = course_reviews.course_id
+          and (
+              c.instructor_id = (select auth.uid())
+              or exists (
+                  select 1
+                  from public.users profile
+                  where profile.id = (select auth.uid())
+                    and lower(profile.role) = 'admin'
+              )
+          )
+    )
+);
+
+revoke all on public.course_reviews from anon, authenticated;
+grant select on public.course_reviews to authenticated;
+
+create or replace function public.record_course_review(
+    p_course_id uuid,
+    p_action text,
+    p_rubric jsonb default '{}'::jsonb,
+    p_feedback text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_role text;
+    v_course public.course%rowtype;
+    v_review public.course_reviews%rowtype;
+    v_feedback text := pg_catalog.btrim(coalesce(p_feedback, ''));
+begin
+    if v_user_id is null then
+        raise exception using errcode = '42501', message = 'Authentication required.';
+    end if;
+
+    select pg_catalog.lower(profile.role)
+    into v_role
+    from public.users profile
+    where profile.id = v_user_id;
+
+    select *
+    into v_course
+    from public.course c
+    where c.id = p_course_id
+    for update;
+
+    if not found then
+        raise exception using errcode = 'P0002', message = 'Course not found.';
+    end if;
+
+    if p_action = 'submit' then
+        if v_role is distinct from 'tutor'
+           or v_course.instructor_id is distinct from v_user_id then
+            raise exception using errcode = '42501', message = 'Only the course tutor can submit it for review.';
+        end if;
+        if v_course.status not in ('Draft', 'Cancelled', 'Published') then
+            raise exception using errcode = '22023', message = 'This course cannot be submitted for review in its current state.';
+        end if;
+
+        update public.course
+        set status = 'Pending Approval',
+            updated_at = pg_catalog.now()
+        where id = p_course_id
+        returning * into v_course;
+
+        insert into public.course_reviews (course_id, reviewer_id, action)
+        values (p_course_id, v_user_id, 'submitted')
+        returning * into v_review;
+    elsif p_action in ('approve', 'request_changes') then
+        if v_role is distinct from 'admin' then
+            raise exception using errcode = '42501', message = 'Only an admin can review a course.';
+        end if;
+        if v_course.status <> 'Pending Approval' then
+            raise exception using errcode = '22023', message = 'The course is not awaiting review.';
+        end if;
+        if pg_catalog.length(v_feedback) > 3000 then
+            raise exception using errcode = '22023', message = 'Review feedback must be 3000 characters or fewer.';
+        end if;
+
+        if p_action = 'approve' then
+            if pg_catalog.jsonb_typeof(p_rubric) is distinct from 'object'
+               or p_rubric ->> 'learning_outcomes' is distinct from 'true'
+               or p_rubric ->> 'curriculum_quality' is distinct from 'true'
+               or p_rubric ->> 'assessment_alignment' is distinct from 'true'
+               or p_rubric ->> 'accessibility' is distinct from 'true'
+               or p_rubric ->> 'pricing_and_metadata' is distinct from 'true' then
+                raise exception using errcode = '22023', message = 'Complete every rubric item before approving.';
+            end if;
+        elsif v_feedback = '' then
+            raise exception using errcode = '22023', message = 'Feedback is required when requesting changes.';
+        end if;
+
+        insert into public.course_reviews (
+            course_id, reviewer_id, action, rubric, feedback
+        )
+        values (
+            p_course_id,
+            v_user_id,
+            case when p_action = 'approve' then 'approved' else 'changes_requested' end,
+            case when p_action = 'approve' then p_rubric else '{}'::jsonb end,
+            nullif(v_feedback, '')
+        )
+        returning * into v_review;
+
+        update public.course
+        set status = case when p_action = 'approve' then 'Published' else 'Draft' end,
+            updated_at = pg_catalog.now()
+        where id = p_course_id
+        returning * into v_course;
+    else
+        raise exception using errcode = '22023', message = 'Unsupported course review action.';
+    end if;
+
+    return pg_catalog.jsonb_build_object(
+        'course', pg_catalog.to_jsonb(v_course),
+        'review', pg_catalog.to_jsonb(v_review)
+    );
+end;
+$$;
+
+revoke all on function public.record_course_review(uuid, text, jsonb, text)
+    from public, anon, authenticated;
+grant execute on function public.record_course_review(uuid, text, jsonb, text)
+    to authenticated;
+
+create or replace function public.require_admin_course_approval()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    requesting_role text;
+begin
+    select pg_catalog.lower(profile.role)
+    into requesting_role
+    from public.users as profile
+    where profile.id = (select auth.uid());
+
+    if new.status = 'Published'
+       and (tg_op = 'INSERT' or old.status is distinct from 'Published')
+       and coalesce((select auth.role()), '') <> 'service_role'
+       and requesting_role is distinct from 'admin' then
+        raise exception using
+            errcode = '42501',
+            message = 'Only an admin can publish a course. Tutors must submit it for approval.';
+    end if;
+
+    if tg_op = 'UPDATE'
+       and old.status = 'Pending Approval'
+       and new.status = 'Published'
+       and requesting_role = 'admin'
+       and not exists (
+           select 1
+           from public.course_reviews r
+           where r.course_id = new.id
+             and r.action = 'approved'
+             and r.id = (
+                 select latest.id
+                 from public.course_reviews latest
+                 where latest.course_id = new.id
+                 order by latest.created_at desc, latest.id desc
+                 limit 1
+             )
+       ) then
+        raise exception using
+            errcode = '42501',
+            message = 'Record an approval decision before publishing this course.';
+    end if;
+
+    return new;
+end;
+$$;
+-- <<< END 20261229040000_course_review_lifecycle.sql
+
+-- >>> BEGIN 20261229050000_safe_course_deletion.sql
+create or replace function public.delete_lms_course(p_course_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_role text;
+    v_course public.course%rowtype;
+begin
+    if v_user_id is null then
+        raise exception using
+            errcode = '42501',
+            message = 'Authentication required.';
+    end if;
+
+    select pg_catalog.lower(profile.role)
+    into v_role
+    from public.users profile
+    where profile.id = v_user_id;
+
+    if v_role is null or v_role not in ('tutor', 'admin') then
+        raise exception using
+            errcode = '42501',
+            message = 'Tutor or Admin role required.';
+    end if;
+
+    select *
+    into v_course
+    from public.course course
+    where course.id = p_course_id
+    for update;
+
+    if not found then
+        raise exception using
+            errcode = 'P0002',
+            message = 'Course not found.';
+    end if;
+
+    if v_role = 'tutor'
+       and v_course.instructor_id is distinct from v_user_id then
+        raise exception using
+            errcode = '42501',
+            message = 'Only the assigned tutor can delete this course.';
+    end if;
+
+    if exists (
+        select 1
+        from public.enrollment enrollment
+        where enrollment.course_id = p_course_id
+    ) or exists (
+        select 1
+        from public.lms_course_payments payment
+        where payment.course_id = p_course_id
+    ) or exists (
+        select 1
+        from public.certificate certificate
+        where certificate.course_id = p_course_id
+    ) or exists (
+        select 1
+        from public.course_reviews review
+        where review.course_id = p_course_id
+    ) then
+        raise exception using
+            errcode = 'P0001',
+            message = 'Courses with enrollment, payment, certificate, or review history cannot be deleted.';
+    end if;
+
+    delete from public.course
+    where id = p_course_id;
+
+    return pg_catalog.jsonb_build_object(
+        'deleted', true,
+        'course_id', p_course_id
+    );
+end;
+$$;
+
+revoke all on function public.delete_lms_course(uuid)
+    from public, anon, authenticated;
+grant execute on function public.delete_lms_course(uuid)
+    to authenticated;
+-- <<< END 20261229050000_safe_course_deletion.sql
+
+-- >>> BEGIN 20261229060000_client_error_reports.sql
+create table public.client_error_reports (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references public.users (id) on delete cascade,
+    application text not null
+        check (application in ('student', 'tutor', 'admin')),
+    message text not null
+        check (length(message) between 1 and 2000),
+    stack text
+        check (stack is null or length(stack) <= 6000),
+    pathname text not null
+        check (length(pathname) between 1 and 300 and left(pathname, 1) = '/'),
+    status text not null default 'new'
+        check (status in ('new', 'triaged', 'resolved')),
+    created_at timestamptz not null default now()
+);
+
+create index client_error_reports_created_at_idx
+    on public.client_error_reports (created_at desc);
+create index client_error_reports_status_created_at_idx
+    on public.client_error_reports (status, created_at desc);
+
+alter table public.client_error_reports enable row level security;
+revoke all on public.client_error_reports from public, anon, authenticated;
+grant insert, select on public.client_error_reports to authenticated;
+
+create policy client_error_reports_insert_own
+    on public.client_error_reports
+    for insert
+    to authenticated
+    with check (user_id = (select auth.uid()));
+
+create policy client_error_reports_read_own_or_admin
+    on public.client_error_reports
+    for select
+    to authenticated
+    using (
+        user_id = (select auth.uid())
+        or exists (
+            select 1
+            from public.users u
+            where u.id = (select auth.uid())
+              and lower(u.role) = 'admin'
+        )
+    );
+-- <<< END 20261229060000_client_error_reports.sql
+
+-- >>> BEGIN 20261230000000_own_lms_profile_update.sql
+create or replace function public.update_own_lms_profile(p_profile jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_user_id uuid := (select auth.uid());
+    v_profile public.users%rowtype;
+    v_key text;
+    v_value text;
+    v_limit integer;
+begin
+    if v_user_id is null or not exists (
+        select 1
+        from public.users profile
+        where profile.id = v_user_id
+    ) then
+        raise exception 'A Techbridge profile is required' using errcode = '42501';
+    end if;
+    if p_profile is null
+       or pg_catalog.jsonb_typeof(p_profile) is distinct from 'object'
+       or p_profile = '{}'::jsonb then
+        raise exception 'Profile fields must be a non-empty JSON object'
+            using errcode = '22023';
+    end if;
+    if exists (
+        select 1
+        from pg_catalog.jsonb_object_keys(p_profile) supplied(key)
+        where supplied.key not in (
+            'first_name', 'second_name', 'bio', 'phone', 'headline',
+            'website', 'linkedin', 'twitter'
+        )
+    ) then
+        raise exception 'Unsupported profile fields' using errcode = '22023';
+    end if;
+
+    for v_key, v_value in
+        select supplied.key, supplied.value #>> '{}'
+        from pg_catalog.jsonb_each(p_profile) supplied(key, value)
+    loop
+        if pg_catalog.jsonb_typeof(p_profile -> v_key) is distinct from 'string' then
+            raise exception 'Profile fields must be strings' using errcode = '22023';
+        end if;
+        v_limit := case v_key
+            when 'first_name' then 100
+            when 'second_name' then 100
+            when 'bio' then 5000
+            when 'phone' then 50
+            when 'headline' then 2000
+            else 2048
+        end;
+        if pg_catalog.length(v_value) > v_limit then
+            raise exception 'Profile field exceeds its maximum length'
+                using errcode = '22023';
+        end if;
+        if v_key in ('website', 'linkedin', 'twitter')
+           and v_value <> ''
+           and v_value !~ '^https?://[^[:space:]]+$' then
+            raise exception 'Profile links must use HTTP or HTTPS'
+                using errcode = '22023';
+        end if;
+    end loop;
+
+    update public.users profile
+    set first_name = case when p_profile ? 'first_name'
+            then pg_catalog.btrim(p_profile ->> 'first_name') else profile.first_name end,
+        second_name = case when p_profile ? 'second_name'
+            then pg_catalog.btrim(p_profile ->> 'second_name') else profile.second_name end,
+        bio = case when p_profile ? 'bio'
+            then pg_catalog.btrim(p_profile ->> 'bio') else profile.bio end,
+        phone = case when p_profile ? 'phone'
+            then pg_catalog.btrim(p_profile ->> 'phone') else profile.phone end,
+        area_of_expertise = case when p_profile ? 'headline'
+            then pg_catalog.btrim(p_profile ->> 'headline') else profile.area_of_expertise end,
+        socials = coalesce(profile.socials, '{}'::jsonb)
+            || case when p_profile ? 'website'
+                then pg_catalog.jsonb_build_object('website', p_profile -> 'website')
+                else '{}'::jsonb end
+            || case when p_profile ? 'linkedin'
+                then pg_catalog.jsonb_build_object('linkedin', p_profile -> 'linkedin')
+                else '{}'::jsonb end
+            || case when p_profile ? 'twitter'
+                then pg_catalog.jsonb_build_object('twitter', p_profile -> 'twitter')
+                else '{}'::jsonb end,
+        updated_at = pg_catalog.now()
+    where profile.id = v_user_id
+    returning * into v_profile;
+
+    return pg_catalog.jsonb_build_object(
+        'id', v_profile.id,
+        'first_name', v_profile.first_name,
+        'second_name', v_profile.second_name,
+        'last_name', v_profile.second_name,
+        'full_name', nullif(
+            pg_catalog.btrim(pg_catalog.concat_ws(' ', v_profile.first_name, v_profile.second_name)),
+            ''
+        ),
+        'email', v_profile.email,
+        'phone', v_profile.phone,
+        'socials', v_profile.socials,
+        'website', v_profile.socials -> 'website',
+        'linkedin', v_profile.socials -> 'linkedin',
+        'twitter', v_profile.socials -> 'twitter',
+        'role', v_profile.role,
+        'avatar', v_profile.avatar,
+        'bio', v_profile.bio,
+        'headline', v_profile.area_of_expertise,
+        'area_of_expertise', v_profile.area_of_expertise
+    );
+end;
+$$;
+
+revoke all on function public.update_own_lms_profile(jsonb)
+    from public, anon, authenticated;
+grant execute on function public.update_own_lms_profile(jsonb)
+    to authenticated;
+-- <<< END 20261230000000_own_lms_profile_update.sql
+
+-- >>> BEGIN 20261230130000_admin_error_report_resolution_audit.sql
+create or replace function public.update_admin_client_error_report_status(
+    p_report_id uuid,
+    p_status text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_actor_id uuid := (select auth.uid());
+    v_actor_name text;
+    v_actor_email text;
+    v_report public.client_error_reports%rowtype;
+    v_old_status text;
+begin
+    if v_actor_id is null then
+        raise exception 'Admin role required' using errcode = '42501';
+    end if;
+
+    select pg_catalog.concat_ws(' ', profile.first_name, profile.second_name),
+           profile.email
+    into v_actor_name, v_actor_email
+    from public.users profile
+    where profile.id = v_actor_id
+      and pg_catalog.lower(profile.role) = 'admin';
+    if not found then
+        raise exception 'Admin role required' using errcode = '42501';
+    end if;
+    if p_status is null or p_status not in ('new', 'triaged', 'resolved') then
+        raise exception 'Invalid error report status' using errcode = '22023';
+    end if;
+
+    select report.*
+    into v_report
+    from public.client_error_reports report
+    where report.id = p_report_id
+    for update;
+    if not found then
+        return null;
+    end if;
+
+    v_old_status := v_report.status;
+    if v_old_status is distinct from p_status then
+        update public.client_error_reports report
+        set status = p_status
+        where report.id = p_report_id
+        returning report.* into v_report;
+
+        insert into public.admin_audit_logs (
+            actor_id, actor_name, actor_email, action, entity_type, entity_id,
+            old_data, new_data
+        )
+        values (
+            v_actor_id,
+            coalesce(nullif(pg_catalog.btrim(v_actor_name), ''), v_actor_email, 'Admin'),
+            v_actor_email,
+            'client_error_report.status_changed',
+            'client_error_reports',
+            v_report.id,
+            pg_catalog.jsonb_build_object(
+                'id', v_report.id,
+                'application', v_report.application,
+                'status', v_old_status
+            ),
+            pg_catalog.jsonb_build_object(
+                'id', v_report.id,
+                'application', v_report.application,
+                'status', v_report.status
+            )
+        );
+    end if;
+
+    return pg_catalog.jsonb_build_object(
+        'report', pg_catalog.to_jsonb(v_report)
+    );
+end;
+$$;
+
+revoke all on function public.update_admin_client_error_report_status(uuid, text)
+    from public, anon, authenticated;
+grant execute on function public.update_admin_client_error_report_status(uuid, text)
+    to authenticated;
+
+create or replace function public.audit_client_error_report_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_actor_name text;
+    v_actor_email text;
+begin
+    select pg_catalog.concat_ws(' ', profile.first_name, profile.second_name),
+           profile.email
+    into v_actor_name, v_actor_email
+    from public.users profile
+    where profile.id = new.user_id;
+
+    insert into public.admin_audit_logs (
+        actor_id, actor_name, actor_email, action, entity_type, entity_id,
+        new_data
+    )
+    values (
+        new.user_id,
+        coalesce(nullif(pg_catalog.btrim(v_actor_name), ''), v_actor_email, 'User'),
+        v_actor_email,
+        'client_error_report.created',
+        'client_error_reports',
+        new.id,
+        pg_catalog.jsonb_build_object(
+            'id', new.id,
+            'application', new.application,
+            'pathname', new.pathname,
+            'status', new.status
+        )
+    );
+    return new;
+end;
+$$;
+
+revoke all on function public.audit_client_error_report_insert()
+    from public, anon, authenticated;
+
+drop trigger if exists audit_client_error_report_insert on public.client_error_reports;
+create trigger audit_client_error_report_insert
+after insert on public.client_error_reports
+for each row execute function public.audit_client_error_report_insert();
+-- <<< END 20261230130000_admin_error_report_resolution_audit.sql
+
+-- >>> BEGIN 20261230150000_lesson_comments_enabled.sql
+alter table public.lesson
+    add column if not exists comments_enabled boolean not null default false;
+
+notify pgrst, 'reload schema';
+-- <<< END 20261230150000_lesson_comments_enabled.sql

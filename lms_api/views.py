@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 COURSE_FIELDS = (
     'id,title,slug,summary,description,level,instructor_id,status,'
-    'category_id,price,currency,language,outcomes,requirements,thumbnail_url,certificate,'
+    'category_id,categories(name),price,currency,language,outcomes,requirements,thumbnail_url,certificate,'
     'certificate_template,certificate_price,'
     'timeframe_days,weekly_plan,created_at,updated_at'
 )
@@ -147,6 +147,9 @@ def api_root(request):
             {'method': 'GET', 'path': '/api/docs/'},
             {'method': 'GET', 'path': '/api/health/'},
             {'method': 'GET', 'path': '/api/admin/users/'},
+            {'method': 'POST', 'path': '/api/errors/'},
+            {'method': 'GET', 'path': '/api/admin/error-reports/'},
+            {'method': 'PATCH', 'path': '/api/admin/error-reports/{report_id}/'},
             {'method': 'PATCH', 'path': '/api/admin/users/{user_id}/role/'},
             {'method': 'GET', 'path': '/api/admin/signup-requests/'},
             {'method': 'POST', 'path': '/api/admin/signup-requests/{user_id}/approve/'},
@@ -365,6 +368,101 @@ def admin_approve_signup_request(request: HttpRequest, user_id: str):
     return JsonResponse(response.data)
 
 
+def _sanitize_error_report_text(value: str) -> str:
+    value = re.sub(
+        r'(?i)\bbearer\s+[a-z0-9._~+/-]+=*',
+        'Bearer [redacted]',
+        value,
+    )
+    return re.sub(
+        r'\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]*',
+        '[redacted token]',
+        value,
+    )
+
+
+@api_errors
+@api_methods('POST')
+def client_error_reports(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    payload = _json_body(request)
+    if set(payload) - {'application', 'message', 'stack', 'pathname'}:
+        raise ApiProblem(400, 'The error report contains unsupported fields.')
+
+    application = payload.get('application')
+    if not isinstance(application, str) or application not in {'student', 'tutor', 'admin'}:
+        raise ApiProblem(400, 'application must be student, tutor, or admin.')
+
+    message = payload.get('message')
+    if not isinstance(message, str) or not message.strip() or len(message) > 2000:
+        raise ApiProblem(400, 'message must be a non-empty string of at most 2000 characters.')
+
+    stack = payload.get('stack', '')
+    if not isinstance(stack, str) or len(stack) > 6000:
+        raise ApiProblem(400, 'stack must be a string of at most 6000 characters.')
+
+    pathname = payload.get('pathname', '')
+    if not isinstance(pathname, str) or len(pathname) > 300 or not pathname.startswith('/'):
+        raise ApiProblem(400, 'pathname must be a local path of at most 300 characters.')
+    if '?' in pathname or '#' in pathname:
+        raise ApiProblem(400, 'pathname must not contain a query string or fragment.')
+
+    record = {
+        'user_id': profile['id'],
+        'application': application,
+        'message': _sanitize_error_report_text(message.strip()),
+        'stack': _sanitize_error_report_text(stack.strip()) or None,
+        'pathname': pathname,
+    }
+    response = client.table('client_error_reports').insert(record).execute()
+    if response is None or not response.data:
+        raise ApiProblem(502, 'The error report could not be saved.')
+    return JsonResponse({'report': response.data[0]}, status=201)
+
+
+@api_errors
+@api_methods('GET')
+def admin_client_error_reports(request: HttpRequest):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    response = (
+        client.table('client_error_reports')
+        .select('id,user_id,application,message,stack,pathname,status,created_at')
+        .order('created_at', desc=True)
+        .limit(100)
+        .execute()
+    )
+    return JsonResponse({'results': response.data or []})
+
+
+@api_errors
+@api_methods('PATCH')
+def admin_client_error_report_status(request: HttpRequest, report_id: str):
+    client, profile = _authenticated_user(request)
+    _require_role(profile, 'admin')
+    payload = _json_body(request)
+    if set(payload) != {'status'}:
+        raise ApiProblem(400, 'Provide only the report status.')
+    status = payload.get('status')
+    if not isinstance(status, str) or status not in {'new', 'triaged', 'resolved'}:
+        raise ApiProblem(400, 'status must be new, triaged, or resolved.')
+
+    response = client.rpc(
+        'update_admin_client_error_report_status',
+        {
+            'p_report_id': _uuid(report_id, 'report_id'),
+            'p_status': status,
+        },
+    ).execute()
+    if (
+        response is None
+        or not isinstance(response.data, dict)
+        or not isinstance(response.data.get('report'), dict)
+    ):
+        raise ApiProblem(404, 'Error report not found.')
+    return JsonResponse(response.data)
+
+
 def _json_body(request: HttpRequest) -> dict:
     try:
         body = json.loads(request.body)
@@ -558,6 +656,49 @@ def _validate_tutor_profile_fields(payload: dict) -> dict:
                 raise ApiProblem(400, 'cv_url must be a secure HTTPS URL.') from None
             if parsed.scheme != 'https' or not parsed.netloc:
                 raise ApiProblem(400, 'cv_url must be a secure HTTPS URL.')
+        validated[field] = value
+    return validated
+
+
+def _validate_lms_profile_fields(payload: dict) -> dict:
+    limits = {
+        'first_name': 100,
+        'second_name': 100,
+        'bio': 5000,
+        'phone': 50,
+        'headline': 2000,
+        'website': 2048,
+        'linkedin': 2048,
+        'twitter': 2048,
+    }
+    unsupported = set(payload) - set(limits)
+    if unsupported:
+        raise ApiProblem(
+            400,
+            f'Unsupported profile fields: {", ".join(sorted(unsupported))}.',
+        )
+    if not payload:
+        raise ApiProblem(400, 'Provide at least one profile field to update.')
+
+    validated = {}
+    for field, value in payload.items():
+        if not isinstance(value, str):
+            raise ApiProblem(400, f'{field} must be a string.')
+        value = value.strip()
+        if len(value) > limits[field]:
+            raise ApiProblem(
+                400,
+                f'{field} must be at most {limits[field]} characters.',
+            )
+        if field in {'website', 'linkedin', 'twitter'} and value:
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme not in {'http', 'https'}
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+            ):
+                raise ApiProblem(400, f'{field} must be a valid HTTP or HTTPS URL.')
         validated[field] = value
     return validated
 
@@ -796,21 +937,28 @@ def courses(request):
 @api_errors
 @api_methods('GET', 'PATCH', 'DELETE')
 def course_detail(request, course_id: str):
-    course_id = _uuid(course_id, 'course_id')
     if request.method == 'GET':
         authorization = request.headers.get('Authorization')
         token = _token(request) if authorization else None
         client = get_supabase_client(token)
-        query = client.table('course').select(COURSE_FIELDS).eq('id', course_id)
+        try:
+            normalized_course_id = str(UUID(course_id))
+        except ValueError:
+            query = client.table('course').select(COURSE_FIELDS).eq('slug', course_id)
+        else:
+            course_id = normalized_course_id
+            query = client.table('course').select(COURSE_FIELDS).eq('id', course_id)
         if not token:
             query = query.eq('status', 'Published')
         response = query.maybe_single().execute()
         if response is None or not response.data:
             raise ApiProblem(404, 'Course not found.')
+        course_id = response.data['id']
         course = _attach_course_rating_summaries(client, [response.data])[0]
         course['rating_notes'] = _public_course_rating_notes(client, course_id)
         return JsonResponse({'course': course})
 
+    course_id = _uuid(course_id, 'course_id')
     client, profile = _authenticated_user(request)
     _require_role(profile, 'tutor', 'admin')
     if request.method == 'DELETE':
@@ -1536,10 +1684,25 @@ def _parse_datetime(value, field: str):
 
 
 @api_errors
-@api_methods('GET')
+@api_methods('GET', 'PATCH')
 def me(request):
-    _, profile = _authenticated_user(request)
-    return JsonResponse({'profile': profile})
+    client, profile = _authenticated_user(request)
+    if request.method == 'GET':
+        return JsonResponse({'profile': profile})
+
+    payload = _json_body(request)
+    if 'last_name' in payload:
+        if 'second_name' in payload:
+            raise ApiProblem(400, 'Provide last_name or second_name, not both.')
+        payload['second_name'] = payload.pop('last_name')
+    validated = _validate_lms_profile_fields(payload)
+    response = client.rpc(
+        'update_own_lms_profile',
+        {'p_profile': validated},
+    ).execute()
+    if response is None or not isinstance(response.data, dict):
+        raise ApiProblem(502, 'The profile could not be updated.')
+    return JsonResponse({'profile': response.data})
 
 
 @api_errors
