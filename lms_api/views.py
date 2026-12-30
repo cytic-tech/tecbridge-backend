@@ -80,6 +80,17 @@ def api_errors(view):
             )
         except APIError as error:
             logger.exception('Supabase request failed.')
+            if error.code == 'PGRST204' and 'comments_enabled' in error.message:
+                return JsonResponse(
+                    {
+                        'error': (
+                            'Lesson comments are not enabled in the database. Apply '
+                            '20261230150000_lesson_comments_enabled.sql and reload the '
+                            'Supabase schema cache.'
+                        )
+                    },
+                    status=503,
+                )
             if error.code in {'401', 'PGRST301'}:
                 return JsonResponse({'error': 'Invalid or expired access token.'}, status=401)
             if error.code == '23505':
@@ -1075,9 +1086,6 @@ def course_review_history(request, course_id: str):
         for key, value in rubric.items()
     ):
         raise ApiProblem(400, 'rubric must contain boolean values for supported review criteria.')
-    if action == 'approve' and rubric != {key: True for key in COURSE_REVIEW_RUBRIC}:
-        raise ApiProblem(400, 'Complete every rubric item before approving.')
-
     feedback = payload.get('feedback')
     if feedback is not None and not isinstance(feedback, str):
         raise ApiProblem(400, 'feedback must be a string.')

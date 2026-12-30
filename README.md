@@ -9,6 +9,10 @@ This Django API uses Supabase Auth for identity and Supabase PostgREST for data.
 3. Install development dependencies with `python -m pip install -r requirements-dev.txt`. This includes the Django Debug Toolbar; it is enabled only when `DJANGO_DEBUG=true`.
 4. Run `run_api.bat`. It creates `.env` from `.env.example` if needed, checks dependencies, and starts the local server. Review `.env` for your Supabase URL and anon/publishable key. Never expose a service-role key.
 
+For existing Supabase databases, apply `20261231000000_course_pending_approval_status.sql`, `20261231010000_course_review_direct_approval.sql`, `20261231020000_course_approval_once.sql`, and `20261231030000_certificate_assessment_gate.sql` after the course review lifecycle migration. These allow tutor submissions to use `Pending Approval`, direct Admin approval, republishing a previously approved course without a second review, and ensure certificates are issued only after required assessments are passed. Students can continue learning while an assignment is being graded; passing the final required assessment then completes the enrollment and allows automatic certificate issuance.
+
+Before deploying tutor lesson creation or editing, also ensure `20261230150000_lesson_comments_enabled.sql` has been applied. The lesson API reads and writes `comments_enabled`; if the database migration is missing, lesson requests fail.
+
 By default, the API listens on `http://127.0.0.1:8002/` to avoid conflicts with other local services. Set `LMS_API_PORT` in `.env` to override the port. Open the API index at `http://127.0.0.1:8002/` or the styled reference at `http://127.0.0.1:8002/api/docs/`. See [API.md](API.md) for the text reference and smoke tests.
 
 ## Performance profiling

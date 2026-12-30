@@ -1920,7 +1920,10 @@ def certificates(request: HttpRequest):
         get=True,
     ).execute().data
     if not complete:
-        raise ApiProblem(409, 'A certificate can only be issued after all course lessons are complete.')
+        raise ApiProblem(
+            409,
+            'A certificate requires all lessons to be complete and every quiz and required assignment to be passed.',
+        )
     certificate_fields = 'id,course_id,user_id,issued_at'
     certificates = (
         client.table('certificate')

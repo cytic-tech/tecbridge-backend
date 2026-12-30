@@ -8,6 +8,10 @@ Detailed reference for the Django API backed by Supabase. The visually styled ve
 3. The batch file checks the Django setup and starts the server at `http://127.0.0.1:8002` by default. Change `LMS_API_PORT` in `.env` if that port is in use. It sets `DJANGO_DEBUG=true` for local development and creates a temporary Django secret if the example placeholder is unchanged.
 4. Open another terminal or an API client to send requests. Press Ctrl+C in the server window to stop it.
 
+For existing Supabase databases, apply `supabase/migrations/20261231000000_course_pending_approval_status.sql`, `supabase/migrations/20261231010000_course_review_direct_approval.sql`, `supabase/migrations/20261231020000_course_approval_once.sql`, and `supabase/migrations/20261231030000_certificate_assessment_gate.sql` after the course review lifecycle migration. These allow tutor submissions to use `Pending Approval`, direct Admin approval, republishing previously approved courses without a second review, and ensure certificates are issued only after required assessments are passed. Students can continue learning while an assignment is being graded; passing the final required assessment then completes the enrollment and allows automatic certificate issuance.
+
+Before deploying tutor lesson creation or editing, also ensure `supabase/migrations/20261230150000_lesson_comments_enabled.sql` has been applied. The lesson API reads and writes `comments_enabled`; if the column is missing from the Supabase schema cache, lesson requests fail.
+
 The batch file uses the existing `.venv\Scripts\python.exe`. If it is missing, open Command Prompt in the project directory and run:
 
 ```bat
@@ -364,7 +368,7 @@ Returns the instructor for a published course. The public response includes only
 
 ### `PATCH, DELETE /courses/{course_id}/`
 
-PATCH updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`. Set `certificate` and `certificate_template` per course; when enabled, the database issues a certificate automatically once the learner completes every lesson.
+PATCH updates an existing course. Tutors can update only courses assigned to them; admins can update any course. Only the course fields listed for creation are accepted; `id`, timestamps, and tutor `instructor_id` cannot be supplied by a tutor. Supplied `title`, `slug`, `summary`, and `description` values must be non-empty. `outcomes` and `requirements`, when supplied, must be arrays of strings. The server updates `updated_at`. Set `certificate` and `certificate_template` per course; when enabled, the database issues a certificate only after the learner completes every lesson and passes every quiz and required assignment.
 
 **Authentication:** tutor or admin.
 
@@ -390,7 +394,7 @@ exists.
 
 ### `GET, POST /courses/{course_id}/reviews/`
 
-Returns course-review history or records a workflow action. The assigned Tutor can submit their course with `{"action":"submit"}`. Admins can approve with all five rubric keys set to `true`, or request changes with non-empty feedback (up to 3000 characters). Approval publishes the course; requesting changes returns it to Draft. Tutors can read their own course history; Admins can read and review any course.
+Returns course-review history or records a workflow action. The assigned Tutor can submit their course for its first approval with `{"action":"submit"}`. Admins can approve directly, optionally including a rubric, or request changes with non-empty feedback (up to 3000 characters). After the first approval, republishing does not require another review. Approval publishes the course; requesting changes returns it to Draft. Tutors can read their own course history; Admins can read and review any course.
 
 **Authentication:** Tutor or Admin.
 
@@ -664,7 +668,7 @@ Invoke-RestMethod -Method Post `
   -Body $body
 ```
 
-For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Tutor submissions enter `Pending Approval`; only an Admin review decision can publish them. Course language defaults to English. Apply the relevant unapplied migrations, including `20261229010000_course_language_tutor_profiles.sql`, `20261229040000_course_review_lifecycle.sql`, and `20261230150000_lesson_comments_enabled.sql`.
+For course authoring, sign in with a `Tutor` or `Admin` profile, then `POST /api/courses/` with the example JSON shown above. A course must be `Published` before learners can enroll in it. Tutor submissions enter `Pending Approval`; only an Admin review decision can publish them for the first time. After approval, tutors may edit and republish without another review. Course language defaults to English. Apply the relevant unapplied migrations, including `20261229000000_certificate_fees_word_lessons.sql`, `20261229010000_course_language_tutor_profiles.sql`, `20261229040000_course_review_lifecycle.sql`, `20261230150000_lesson_comments_enabled.sql`, `20261231000000_course_pending_approval_status.sql`, `20261231010000_course_review_direct_approval.sql`, `20261231020000_course_approval_once.sql`, and `20261231030000_certificate_assessment_gate.sql`.
 
 ### Certificate branding
 
@@ -684,7 +688,7 @@ The routes below use bearer authentication unless marked public. Tutors can muta
 | `/categories/{category_id}/` | PATCH, DELETE | Admin only. |
 | `/courses/{course_id}/` | GET, PATCH, DELETE | Read/update a course; assigned Tutor or Admin deletes only courses without enrollment, payment, certificate, or review history. |
 | `/courses/{course_id}/modules/` | GET, POST | Read for public published courses or enrolled students; course staff create modules. |
-| `/courses/{course_id}/reviews/` | GET, POST | Course owner and Admin read history; Tutors submit; Admins approve with the rubric or request changes. |
+| `/courses/{course_id}/reviews/` | GET, POST | Course owner and Admin read history; Tutors submit for first approval; Admins approve directly or request changes. |
 | `/courses/{course_id}/instructor/` | GET | Public instructor display information for a published course; excludes email and phone. |
 | `/courses/{course_id}/rating/` | GET, POST | Get rating summary and submit/update a 1–5 star rating as an enrolled student. |
 | `/courses/{course_id}/thumbnail/` | POST | Assigned tutor or Admin uploads a public course thumbnail. |
@@ -738,7 +742,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | `/me/tutor-profile/` | PATCH | Tutor updates own public name, biography, expertise, credentials, or private CV reference. |
 | `/me/tutor-cv/` | GET, POST, DELETE | Tutor manages private CV; Admins can request a temporary download URL for a tutor CV. |
 
-Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts a `score`; XP is taken from the Admin-configured assignment-review policy and recorded with the grade in one database transaction. Certificates are **not automatic**: staff can issue one only when the student is enrolled and every lesson in the course has been completed.
+Tutors place assignments within a course module, giving each a title, instructions, and optional maximum score. Learners upload supported files directly; submissions are stored privately and only the owner or course staff can get a short-lived signed download URL. Staff grading accepts a `score`; XP is taken from the Admin-configured assignment-review policy and recorded with the grade in one database transaction. Learners may continue through course lessons while an assignment is awaiting grading, but the assignment must meet its pass mark before a certificate can be issued. Staff issuance also requires every lesson to be complete and every quiz to be passed.
 
 Store the resource upload response's `path` in a lesson's `content_url` or notes JSON. Do not persist the temporary `signed_url`; request a fresh URL from `/modules/{module_id}/resources/signed-url/` when the file is displayed.
 
@@ -753,7 +757,7 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `PATCH /categories/{id}/` (Admin) | One or more of `name`, `slug`, `description`, `parent_id` | `category`; `DELETE` returns `deleted` |
 | `POST /uploads/profile-image/` | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | `avatar` public URL and `path`; updates the caller's profile |
 | `GET /courses/{id}/modules/` | None | `results[]`: `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at` |
-| `GET /courses/{id}/reviews/` | Tutor owner or Admin | `results[]`: `id`, `course_id`, `reviewer_id`, `action`, `rubric`, `feedback`, `created_at` |
+| `GET /courses/{id}/reviews/` | Tutor owner or Admin | `results[]`: `id`, `course_id`, `reviewer_id`, `action`, `rubric` (empty when omitted on approval), `feedback`, `created_at` |
 | `GET /courses/{id}/instructor/` | None; published course only | `instructor`: `id`, `first_name`, `second_name`, `full_name`, `avatar`, `country`, `socials`, `bio`, `area_of_expertise`, `academic_credentials`; private CV references are excluded |
 | `POST /courses/{id}/modules/` (course staff) | `title` non-empty, `position` integer >= 0; `description` optional (defaults to empty string) | `module` with the module fields above |
 | `POST /courses/{id}/thumbnail/` (course staff) | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | Updated `course`, including `thumbnail_url` |
@@ -856,7 +860,7 @@ Admins configure the XP policy through `GET /xp/settings/` and `PUT /xp/settings
 
 ### `GET /analytics/student/`
 
-Student, Tutor, or Admin. Returns the caller's enrollment and completed-course counts, per-course lesson completion totals and percentage, quiz attempts/passes/accuracy, XP total, and issued certificates. A course is completed when all its lessons are marked complete. Quiz accuracy is total correct answers divided by total questions across attempts. No other user's information is returned.
+Student, Tutor, or Admin. Returns the caller's enrollment and completed-course counts, per-course lesson completion totals and percentage, quiz attempts/passes/accuracy, XP total, and issued certificates. A course is completed when all its lessons are marked complete and every quiz and required assignment is passed. Quiz accuracy is total correct answers divided by total questions across attempts. No other user's information is returned.
 
 ### `GET /analytics/student/classmates/`
 

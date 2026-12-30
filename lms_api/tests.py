@@ -1202,6 +1202,42 @@ class LmsApiTests(TestCase):
             ignore_duplicates=True,
         )
 
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    def test_staff_cannot_issue_certificate_before_assessments_are_passed(
+        self,
+        authenticated_user,
+        require_course_staff,
+    ):
+        user_id, course_id = str(uuid4()), str(uuid4())
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = False
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Admin'},
+        )
+
+        response = self.client.post(
+            '/api/certificates/',
+            data={'course_id': course_id, 'user_id': user_id},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('required assignment to be passed', response.json()['error'])
+        client.table.assert_not_called()
+        client.rpc.assert_called_once_with(
+            'is_lms_course_complete',
+            {'p_user_id': user_id, 'p_course_id': course_id},
+            get=True,
+        )
+        require_course_staff.assert_called_once_with(
+            client,
+            {'id': ANY, 'role': 'Admin'},
+            course_id,
+        )
+
     @patch('lms_api.workflow_views._authenticated_user')
     def test_tutor_certificate_list_is_scoped_to_owned_courses(self, authenticated_user):
         tutor_id, owned_course_id = str(uuid4()), str(uuid4())
@@ -1517,6 +1553,50 @@ class LmsApiTests(TestCase):
             lesson_id,
             {'comments_enabled': True},
             'id,title,position,type,notes,module_id,content_url,xp_value,comments_enabled',
+        )
+
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._client')
+    def test_module_lesson_creation_reports_missing_comments_migration(
+        self,
+        get_client,
+        course_for_module,
+        authenticated_user,
+        require_course_staff,
+        insert,
+    ):
+        module_id, course_id = str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        course_for_module.return_value = course_id
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        insert.side_effect = APIError({
+            'code': 'PGRST204',
+            'message': "Could not find the 'comments_enabled' column of 'lesson' in the schema cache",
+        })
+
+        response = self.client.post(
+            f'/api/modules/{module_id}/lessons/',
+            data={
+                'title': 'Introduction',
+                'position': 0,
+                'type': 'Text',
+                'comments_enabled': False,
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(
+            '20261230150000_lesson_comments_enabled.sql',
+            response.json()['error'],
         )
 
     @patch('lms_api.workflow_views._insert')
@@ -2602,12 +2682,15 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.json()['course']['status'], 'Published')
 
     @patch('lms_api.views._authenticated_user')
-    def test_tutor_republishing_course_requests_admin_approval(self, authenticated_user):
+    def test_tutor_republishing_previously_approved_course_does_not_require_review(
+        self,
+        authenticated_user,
+    ):
         course_id = str(uuid4())
         client = MagicMock()
         client.rpc.return_value.execute.return_value.data = {
-            'course': {'id': course_id, 'status': 'Pending Approval'},
-            'review': {'action': 'submitted'},
+            'course': {'id': course_id, 'status': 'Published'},
+            'review': None,
         }
         authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
 
@@ -2629,7 +2712,33 @@ class LmsApiTests(TestCase):
                 'p_feedback': None,
             },
         )
+        self.assertEqual(response.json()['course']['status'], 'Published')
+
+    @patch('lms_api.views._authenticated_user')
+    def test_tutor_can_edit_course_while_pending_approval(self, authenticated_user):
+        course_id = str(uuid4())
+        query = MagicMock()
+        query.update.return_value = query
+        query.eq.return_value = query
+        query.select.return_value = query
+        query.execute.return_value = SimpleNamespace(
+            data=[{'id': course_id, 'description': 'Updated course content.', 'status': 'Pending Approval'}],
+        )
+        client = MagicMock()
+        client.table.return_value = query
+        authenticated_user.return_value = (client, {'id': str(uuid4()), 'role': 'Tutor'})
+
+        response = self.client.patch(
+            f'/api/courses/{course_id}/',
+            data={'description': 'Updated course content.'},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['course']['status'], 'Pending Approval')
+        query.update.assert_called_once()
+        client.rpc.assert_not_called()
 
     @patch('lms_api.views._authenticated_user')
     def test_tutor_can_submit_owned_course_for_review(self, authenticated_user):
@@ -2670,7 +2779,7 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.json()['course']['status'], 'Pending Approval')
 
     @patch('lms_api.views._authenticated_user')
-    def test_course_review_approval_requires_all_rubric_criteria(self, authenticated_user):
+    def test_admin_can_approve_without_a_rubric(self, authenticated_user):
         admin_id = str(uuid4())
         course_id = str(uuid4())
         query = MagicMock()
@@ -2682,21 +2791,30 @@ class LmsApiTests(TestCase):
         )
         client = MagicMock()
         client.table.return_value = query
+        client.rpc.return_value.execute.return_value.data = {
+            'course': {'id': course_id, 'status': 'Published'},
+            'review': {'action': 'approved', 'rubric': {}},
+        }
         authenticated_user.return_value = (client, {'id': admin_id, 'role': 'Admin'})
 
         response = self.client.post(
             f'/api/courses/{course_id}/reviews/',
-            data={'action': 'approve', 'rubric': {'learning_outcomes': True}},
+            data={'action': 'approve'},
             content_type='application/json',
             HTTP_AUTHORIZATION='Bearer test-token',
         )
 
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            response.json(),
-            {'error': 'Complete every rubric item before approving.'},
+        self.assertEqual(response.status_code, 200)
+        client.rpc.assert_called_once_with(
+            'record_course_review',
+            {
+                'p_course_id': course_id,
+                'p_action': 'approve',
+                'p_rubric': {},
+                'p_feedback': None,
+            },
         )
-        client.rpc.assert_not_called()
+        self.assertEqual(response.json()['course']['status'], 'Published')
 
     @patch('lms_api.views._authenticated_user')
     def test_admin_can_approve_with_a_complete_rubric(self, authenticated_user):
