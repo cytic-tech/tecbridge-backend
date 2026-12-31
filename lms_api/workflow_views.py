@@ -38,7 +38,7 @@ QUIZ_FIELDS = (
     'id,title,objectives,lesson_id,xp_value,duration_minutes,created_at,updated_at'
 )
 QUESTION_FIELDS = 'id,question,quizzes_id,question_no'
-ASSIGNMENT_FIELDS = 'id,title,questions,module_id,total_score,pass_mark'
+ASSIGNMENT_FIELDS = 'id,title,questions,module_id,lesson_id,total_score,pass_mark'
 UPLOAD_FIELDS = (
     'id,upload_url,user_id,module_id,xp_value,score,created_at,updated_at,assignment_id'
 )
@@ -157,6 +157,16 @@ def _course_for_assignment(client, assignment_id: str) -> tuple[str, str]:
     return _course_for_module(client, assignment['module_id']), assignment['module_id']
 
 
+def _validate_assignment_lesson(client, module_id: str, lesson_id) -> str | None:
+    if lesson_id is None:
+        return None
+    lesson_id = _uuid(lesson_id, 'lesson_id')
+    lesson = _get_one(client, 'lesson', 'id,module_id', id=lesson_id)
+    if not lesson or lesson.get('module_id') != module_id:
+        raise ApiProblem(400, 'lesson_id must reference a lesson in the assignment module.')
+    return lesson_id
+
+
 def _require_course_staff(client, profile: dict, course_id: str) -> dict:
     role = str(profile.get('role', '')).strip().lower()
     if role not in {'tutor', 'admin'}:
@@ -172,7 +182,7 @@ def _require_course_staff(client, profile: dict, course_id: str) -> dict:
 def _require_enrollment(client, profile: dict, course_id: str) -> dict:
     response = (
         client.table('enrollment')
-        .select('id,user_id,course_id,completed_at,expires_at,attempt_number')
+        .select('id,user_id,course_id,completed_at,expires_at,attempt_number,withdrawn_at')
         .eq('user_id', profile['id'])
         .eq('course_id', course_id)
         .order('attempt_number', desc=True)
@@ -183,6 +193,8 @@ def _require_enrollment(client, profile: dict, course_id: str) -> dict:
     enrollment = response.data if response is not None else None
     if not enrollment:
         raise ApiProblem(403, 'Enrollment in this course is required.')
+    if enrollment.get('withdrawn_at'):
+        raise ApiProblem(403, 'This enrollment has been withdrawn.')
     if (
         not enrollment.get('completed_at')
         and _parse_datetime(enrollment['expires_at'], 'enrollment expires_at') <= timezone.now()
@@ -822,6 +834,23 @@ def course_modules(request: HttpRequest, course_id: str):
             .order('position')
             .limit(100)
         )
+        module_ids = [row['id'] for row in rows if row.get('id')]
+        lessons_by_module: dict[str, list[dict]] = {module_id: [] for module_id in module_ids}
+        if module_ids:
+            lesson_rows = _all_rows(
+                client.table('lesson')
+                .select(LESSON_FIELDS)
+                .in_('module_id', module_ids)
+                .order('position')
+            )
+            for lesson in lesson_rows:
+                module_id = str(lesson.get('module_id', ''))
+                if module_id in lessons_by_module:
+                    lessons_by_module[module_id].append(lesson)
+        rows = [
+            {**row, 'lessons': lessons_by_module.get(str(row.get('id', '')), [])}
+            for row in rows
+        ]
         return JsonResponse({'results': rows})
 
     client, profile = _authenticated_user(request)
@@ -1321,7 +1350,7 @@ def module_assignments(request: HttpRequest, module_id: str):
     _require_course_staff(client, profile, course_id)
     payload = _allowed(
         _json_body(request),
-        {'title', 'questions', 'total_score', 'pass_mark'},
+        {'title', 'questions', 'total_score', 'pass_mark', 'lesson_id'},
         'assignment',
     )
     if 'title' in payload:
@@ -1335,6 +1364,11 @@ def module_assignments(request: HttpRequest, module_id: str):
         'title': payload.get('title', 'Assignment').strip(),
         'questions': payload['questions'].strip(),
         'module_id': module_id,
+        'lesson_id': _validate_assignment_lesson(
+            client,
+            module_id,
+            payload.get('lesson_id'),
+        ),
         'total_score': payload.get('total_score'),
         'pass_mark': payload.get('pass_mark') if payload.get('pass_mark') is not None else 50,
     }
@@ -1348,7 +1382,7 @@ def module_assignments(request: HttpRequest, module_id: str):
 def assignment_detail(request: HttpRequest, assignment_id: str):
     assignment_id = _uuid(assignment_id, 'assignment_id')
     client = _client(request)
-    course_id, _ = _course_for_assignment(client, assignment_id)
+    course_id, current_module_id = _course_for_assignment(client, assignment_id)
     if request.method == 'GET':
         _authorize_course_read(client, request, course_id)
         return JsonResponse({
@@ -1361,7 +1395,7 @@ def assignment_detail(request: HttpRequest, assignment_id: str):
         return JsonResponse({'deleted': True})
     payload = _allowed(
         _json_body(request),
-        {'title', 'questions', 'total_score', 'pass_mark'},
+        {'title', 'questions', 'total_score', 'pass_mark', 'module_id', 'lesson_id'},
         'assignment',
     )
     if not payload:
@@ -1379,6 +1413,21 @@ def assignment_detail(request: HttpRequest, assignment_id: str):
         payload['title'] = payload['title'].strip()
     if 'questions' in payload:
         payload['questions'] = payload['questions'].strip()
+    target_module_id = current_module_id
+    if 'module_id' in payload:
+        target_module_id = _uuid(payload['module_id'], 'module_id')
+        target_course_id = _course_for_module(client, target_module_id)
+        if target_course_id != course_id:
+            _require_course_staff(client, profile, target_course_id)
+        payload['module_id'] = target_module_id
+        if target_module_id != current_module_id and 'lesson_id' not in payload:
+            payload['lesson_id'] = None
+    if 'lesson_id' in payload:
+        payload['lesson_id'] = _validate_assignment_lesson(
+            client,
+            target_module_id,
+            payload['lesson_id'],
+        )
     return JsonResponse({
         'assignment': _update(client, 'assignment', assignment_id, payload, ASSIGNMENT_FIELDS),
     })

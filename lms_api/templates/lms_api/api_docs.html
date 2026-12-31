@@ -424,7 +424,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
           <p class="response-line"><strong>200 OK</strong> returns <code>{"results": [ ... ]}</code>.</p>
         </article>
         <article class="endpoint">
-          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student</span></div>
+          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/enrollments/</code><span class="auth-badge auth-required">Student, Tutor, Admin</span></div>
           <p>Enrolls the caller in a published free course. The user ID is derived from the verified profile; clients cannot enroll another user. Paid courses require a completed MakyPay purchase; the database also rejects direct enrollment into a paid course. Active and completed enrollments cannot be repeated. An unfinished expired attempt can be restarted with a new attempt number and fresh course progress.</p>
           <div class="code-block">
             <div class="code-title">REQUEST · APPLICATION/JSON</div>
@@ -433,6 +433,11 @@ if (signedOut.error) throw signedOut.error;</code></pre>
 }</code></pre>
           </div>
           <p class="response-line"><strong>201 Created</strong> returns <code>{"enrollment": { ... }}</code>.</p>
+        </article>
+        <article class="endpoint">
+          <div class="endpoint-title"><span class="method method-post">POST</span><code>/api/enrollments/{enrollment_id}/withdraw/</code><span class="auth-badge auth-required">Enrolled learner</span></div>
+          <p>Withdraws the authenticated user's enrollment and removes their course progress, ratings, assessment attempts, assignment submissions, lesson comments, certificates, and related XP. Discussion forum content, enrollment/payment records are retained. Assignment files must be removed before the withdrawal completes; withdrawing does not automatically refund a payment.</p>
+          <p class="response-line"><strong>200 OK</strong> returns <code>{"enrollment": { ... "withdrawn_at": "..." }}</code>.</p>
         </article>
         <article class="endpoint">
           <div class="endpoint-title"><span class="method method-patch">PATCH</span><code>/api/enrollments/{enrollment_id}/tasks/{task_id}/</code><span class="auth-badge auth-required">Student</span></div>
@@ -497,7 +502,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>/api/categories/</code><br><code>/api/categories/{id}/</code></td><td>GET, POST<br>PATCH, DELETE</td><td>Public category list; Admin manages categories.</td></tr>
               <tr><td><code>/api/uploads/profile-image/</code></td><td>POST</td><td>Authenticated users upload their own public profile image.</td></tr>
               <tr><td><code>/api/courses/{course_id}/</code></td><td>GET, PATCH, DELETE</td><td>Assigned Tutors or Admins can delete only courses with no learner, payment, certificate, or review history.</td></tr>
-              <tr><td><code>/api/courses/{course_id}/modules/</code><br><code>/api/modules/{module_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course modules; staff create, update, and remove.</td></tr>
+              <tr><td><code>/api/courses/{course_id}/modules/</code><br><code>/api/modules/{module_id}/</code></td><td>GET, POST<br>GET, PATCH, DELETE</td><td>Course modules and their lessons in one response; staff create, update, and remove modules.</td></tr>
               <tr><td><code>/api/courses/{course_id}/reviews/</code></td><td>GET, POST</td><td>Tutors submit courses; Admins approve using a quality rubric or request changes; review history is retained.</td></tr>
               <tr><td><code>/api/courses/{course_id}/instructor/</code></td><td>GET</td><td>Public instructor display information for a published course; excludes email and phone.</td></tr>
               <tr><td><code>/api/courses/{course_id}/rating/</code></td><td>GET, POST</td><td>Get aggregates and submit/update a 1–5 star rating as an enrolled student.</td></tr>
@@ -583,7 +588,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td><code>GET /api/quizzes/{id}/questions/</code></td><td>None</td><td><code>results[]</code> has <code>id, question, question_no, answers, correct_answer</code>; answer key is null for learners.</td></tr>
               <tr><td><code>PUT /api/questions/{id}/options/</code> (course staff)</td><td><code>answers</code> non-empty string array; <code>correct_answer</code> must be one of them</td><td><code>{"options": {id,question_id,answers}}</code></td></tr>
               <tr><td><code>POST /api/quizzes/{id}/attempts/</code> (Student)</td><td><code>answers</code> object mapping question UUIDs to selected answer strings</td><td><code>{"attempt": {id,user_id,score,is_passed,quiz_id,taken_at,total_qns,created_at,updated_at}}</code></td></tr>
-              <tr><td><code>POST /api/modules/{id}/assignments/</code> (course staff)</td><td><code>questions</code>; optional non-negative <code>total_score</code> or null</td><td><code>{"assignment": {id,questions,module_id,total_score}}</code></td></tr>
+              <tr><td><code>POST /api/modules/{id}/assignments/</code> (course staff)</td><td><code>questions</code>; optional same-module <code>lesson_id</code> and non-negative <code>total_score</code> or null</td><td><code>{"assignment": {id,questions,module_id,lesson_id,total_score}}</code></td></tr>
               <tr><td><code>POST /api/assignments/{id}/submissions/</code> (Student)</td><td><code>upload_url</code> required, max 2048 characters</td><td><code>submission</code>: <code>id, upload_url, user_id, module_id, xp_value, score, created_at, updated_at, assignment_id</code></td></tr>
               <tr><td><code>PATCH /api/assignment-submissions/{id}/</code> (course staff)</td><td>At least one of non-negative <code>score</code> or <code>xp_value</code>; omitted values retain their saved values</td><td><code>submission</code> with the fields above</td></tr>
               <tr><td><code>GET /api/courses/{id}/forum/</code></td><td>None; enrolled Student or course staff</td><td><code>{"forum": {id,course_id,created_at,updated_at}}</code>; forums are automatically created for courses</td></tr>
@@ -599,7 +604,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
           </table>
         </div>
         <p class="note"><strong>Course certificates:</strong> Course create/update accepts <code>certificate</code> and the fixed <code>techbridge-achievement</code> certificate template. Admins configure the logo, slogan, signature, and signatory through the certificate branding endpoints. Enabled courses issue certificates automatically after learners complete every lesson. All issued certificates include a QR code that publicly verifies the recorded recipient, course, and issue time.</p>
-        <p class="note"><strong>Update fields:</strong> Module: <code>title, description, position</code>; lesson: <code>title, position, type, notes, content_url, xp_value, comments_enabled</code>; quiz: <code>objectives, xp_value</code>; question: <code>question, question_no</code>; assignment: <code>questions, total_score</code>; discussion: <code>title</code>; post: <code>body</code>; comment: <code>description, upload_url</code>. PATCH accepts one or more listed fields. Delete returns <code>{"deleted":true}</code>.</p>
+        <p class="note"><strong>Update fields:</strong> Module: <code>title, description, position</code>; lesson: <code>title, position, type, notes, content_url, xp_value, comments_enabled</code>; quiz: <code>objectives, xp_value</code>; question: <code>question, question_no</code>; assignment: <code>title, questions, total_score, pass_mark, module_id, lesson_id</code>. A linked lesson must belong to the assignment module. PATCH accepts one or more listed fields. Delete returns <code>{"deleted":true}</code>.</p>
         <p class="note"><strong>Profile scope:</strong> <code>GET /api/me/</code> reads the caller profile. Tutors can update their public name, biography, expertise, credentials, and private CV reference with <code>PATCH /api/me/tutor-profile/</code>. Tutor CVs are stored privately in the <code>Tutor_CVs</code> bucket and are accessible only to the Tutor and Admins; profile-image upload updates only the caller's avatar.</p>
         <h3>Read models</h3>
         <div class="table-wrap">
@@ -615,7 +620,7 @@ if (signedOut.error) throw signedOut.error;</code></pre>
               <tr><td>Category</td><td><code>id, name, slug, description, created_at, updated_at</code></td></tr>
               <tr><td>Module</td><td><code>id, title, description, position, course_id, created_at, updated_at</code></td></tr>
               <tr><td>Lesson</td><td><code>id, title, position, type, notes, module_id, content_url, xp_value</code></td></tr>
-              <tr><td>Quiz / assignment</td><td>Quiz: <code>id, objectives, lesson_id, xp_value, created_at, updated_at</code>. Assignment: <code>id, questions, module_id, total_score</code>.</td></tr>
+              <tr><td>Quiz / assignment</td><td>Quiz: <code>id, objectives, lesson_id, xp_value, created_at, updated_at</code>. Assignment: <code>id, questions, module_id, lesson_id, total_score, pass_mark</code>.</td></tr>
               <tr><td>Quiz question</td><td><code>id, question, question_no, answers, correct_answer</code>; correct answer is null for learners.</td></tr>
               <tr><td>Submission</td><td><code>id, upload_url, user_id, module_id, xp_value, score, created_at, updated_at, assignment_id</code></td></tr>
               <tr><td>Forum discussion / post</td><td>Every course has a forum; new forums have no discussions. Discussion: <code>id, title, forum_id, profile_image, created_at, updated_at, created_by</code>. Post: <code>id, discussion_id, user_id, body, parent_id, created_at</code>.</td></tr>

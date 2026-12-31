@@ -3,12 +3,12 @@ Detailed reference for the Django API backed by Supabase. The visually styled ve
 
 ## 1. Start locally
 
-1. For a brand-new Supabase project, run `supabase/all_migrations_combined.sql` once in the Supabase SQL Editor. It creates the required Storage buckets and includes the schema, RLS policies, functions, storage setup, and later changes. Do not run it on an existing database or alongside individual migrations. For an existing database, use only migrations verified as not yet applied. Apply this setup to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
+1. For a brand-new Supabase project, run `supabase/all_migrations_combined.sql` once in the Supabase SQL Editor, then run `supabase/migrations/20261231050000_course_withdrawal.sql`, `supabase/migrations/20261231060000_public_tutor_avatar_from_auth_metadata.sql`, and `supabase/migrations/20261231070000_ignore_withdrawn_student_analytics.sql` to apply the latest withdrawal cleanup, public tutor-avatar behavior, and withdrawn-course analytics fix. Do not run the combined file on an existing database or alongside the full set of individual migrations. For an existing database, use only migrations verified as not yet applied. Apply this setup to the same Supabase project configured by the Tutor app's `VITE_SUPABASE_URL` and the backend's `SUPABASE_URL`. Existing unfinished enrollments receive a fresh timeframe and an equal-length extension when the timetable migration is applied.
 2. Install local development dependencies with `.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`. Double-click `run_api.bat`, or run it from Command Prompt. On first run it creates `.env` from `.env.example`. Check that `.env` has the correct `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
 3. The batch file checks the Django setup and starts the server at `http://127.0.0.1:8002` by default. Change `LMS_API_PORT` in `.env` if that port is in use. It sets `DJANGO_DEBUG=true` for local development and creates a temporary Django secret if the example placeholder is unchanged.
 4. Open another terminal or an API client to send requests. Press Ctrl+C in the server window to stop it.
 
-For existing Supabase databases, apply `supabase/migrations/20261231000000_course_pending_approval_status.sql`, `supabase/migrations/20261231010000_course_review_direct_approval.sql`, `supabase/migrations/20261231020000_course_approval_once.sql`, and `supabase/migrations/20261231030000_certificate_assessment_gate.sql` after the course review lifecycle migration. These allow tutor submissions to use `Pending Approval`, direct Admin approval, republishing previously approved courses without a second review, and ensure certificates are issued only after required assessments are passed. Students can continue learning while an assignment is being graded; passing the final required assessment then completes the enrollment and allows automatic certificate issuance.
+For existing Supabase databases, apply `supabase/migrations/20261231000000_course_pending_approval_status.sql`, `supabase/migrations/20261231010000_course_review_direct_approval.sql`, `supabase/migrations/20261231020000_course_approval_once.sql`, `supabase/migrations/20261231030000_certificate_assessment_gate.sql`, `supabase/migrations/20261231040000_assignment_lesson_link.sql`, `supabase/migrations/20261231050000_course_withdrawal.sql`, `supabase/migrations/20261231060000_public_tutor_avatar_from_auth_metadata.sql`, and `supabase/migrations/20261231070000_ignore_withdrawn_student_analytics.sql` after the course review lifecycle migration. These allow tutor submissions to use `Pending Approval`, direct Admin approval, republishing previously approved courses without a second review, ensure certificates are issued only after required assessments are passed, let assignments be linked to a lesson, let learners withdraw while removing course progress and contributions, expose tutor avatar URLs stored in profile/Auth metadata, and exclude withdrawn courses from student analytics. Discussion forum content and payment records are retained; withdrawal does not automatically refund a payment. Students can continue learning while an assignment is being graded; passing the final required assessment then completes the enrollment and allows automatic certificate issuance.
 
 Before deploying tutor lesson creation or editing, also ensure `supabase/migrations/20261230150000_lesson_comments_enabled.sql` has been applied. The lesson API reads and writes `comments_enabled`; if the column is missing from the Supabase schema cache, lesson requests fail.
 
@@ -687,7 +687,7 @@ The routes below use bearer authentication unless marked public. Tutors can muta
 | `/categories/` | GET, POST | Public category list; Admin creates categories. |
 | `/categories/{category_id}/` | PATCH, DELETE | Admin only. |
 | `/courses/{course_id}/` | GET, PATCH, DELETE | Read/update a course; assigned Tutor or Admin deletes only courses without enrollment, payment, certificate, or review history. |
-| `/courses/{course_id}/modules/` | GET, POST | Read for public published courses or enrolled students; course staff create modules. |
+| `/courses/{course_id}/modules/` | GET, POST | Read modules and their lessons in one response for public published courses or enrolled students; course staff create modules. |
 | `/courses/{course_id}/reviews/` | GET, POST | Course owner and Admin read history; Tutors submit for first approval; Admins approve directly or request changes. |
 | `/courses/{course_id}/instructor/` | GET | Public instructor display information for a published course; excludes email and phone. |
 | `/courses/{course_id}/rating/` | GET, POST | Get rating summary and submit/update a 1–5 star rating as an enrolled student. |
@@ -715,6 +715,7 @@ Lesson creation accepts `title`, `position`, and `type` (`Video`, `Audio`, `Text
 | --- | --- | --- |
 | `/modules/{module_id}/assignments/` | GET, POST | Course participants read; course staff create assignments. |
 | `/assignments/{assignment_id}/` | GET, PATCH, DELETE | Course participants read; course staff manage. |
+| `/enrollments/{enrollment_id}/withdraw/` | POST | The enrolled user withdraws their own enrollment. Course progress, ratings, assessments, submissions, lesson comments, certificates, and related XP are removed; forum discussions/posts and payment records are retained. |
 | `/assignments/{assignment_id}/submissions/` | GET, POST | Enrolled learners upload/view their own files; staff view all submissions. |
 | `/assignment-submissions/{submission_id}/download/` | GET | Submission owner or course staff receive a short-lived signed file URL. |
 | `/assignment-submissions/{submission_id}/` | PATCH | Course staff submit a score; the admin-configured assignment-review XP reward is applied transactionally. Clients cannot choose the XP amount. |
@@ -756,7 +757,7 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `POST /categories/` (Admin) | `name`, `slug` required; `description` optional; `parent_id` optional (must reference a top-level category) | `category` with the category fields above |
 | `PATCH /categories/{id}/` (Admin) | One or more of `name`, `slug`, `description`, `parent_id` | `category`; `DELETE` returns `deleted` |
 | `POST /uploads/profile-image/` | Multipart `file`: JPG/JPEG, PNG, or WebP; maximum 5 MB | `avatar` public URL and `path`; updates the caller's profile |
-| `GET /courses/{id}/modules/` | None | `results[]`: `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at` |
+| `GET /courses/{id}/modules/` | None | `results[]`: `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`, and `lessons[]` with lesson fields |
 | `GET /courses/{id}/reviews/` | Tutor owner or Admin | `results[]`: `id`, `course_id`, `reviewer_id`, `action`, `rubric` (empty when omitted on approval), `feedback`, `created_at` |
 | `GET /courses/{id}/instructor/` | None; published course only | `instructor`: `id`, `first_name`, `second_name`, `full_name`, `avatar`, `country`, `socials`, `bio`, `area_of_expertise`, `academic_credentials`; private CV references are excluded |
 | `POST /courses/{id}/modules/` (course staff) | `title` non-empty, `position` integer >= 0; `description` optional (defaults to empty string) | `module` with the module fields above |
@@ -775,7 +776,8 @@ JSON API request bodies are objects. Unknown fields are rejected with `400`; use
 | `POST /quizzes/{id}/attempts/start/` (enrolled learner) | Empty body | `attempt_session`: `id`, `started_at`, `duration_minutes` |
 | `POST /quizzes/{id}/attempts/` (enrolled learner) | `attempt_session_id`; `answers`: object mapping question UUIDs to selected answer strings (may be empty when time expires) | `attempt`: `id`, `user_id`, `score`, `is_passed`, `quiz_id`, `taken_at`, `total_qns`, `created_at`, `updated_at` |
 | `GET /quizzes/{id}/attempts/` | None; students see their own, staff see course attempts | `results[]` with the attempt fields above |
-| `POST /modules/{id}/assignments/` (course staff) | `title`, `questions` (instructions); optional `total_score` integer >= 0 or `null`, `pass_mark` integer 0–100 (defaults to 50) | `assignment`: `id`, `title`, `questions`, `module_id`, `total_score`, `pass_mark` |
+| `POST /modules/{id}/assignments/` (course staff) | `title`, `questions` (instructions); optional `lesson_id` from the same module, `total_score` integer >= 0 or `null`, `pass_mark` integer 0–100 (defaults to 50) | `assignment`: `id`, `title`, `questions`, `module_id`, `lesson_id`, `total_score`, `pass_mark` |
+| `POST /enrollments/{id}/withdraw/` (enrolled learner) | Empty body; only the authenticated enrollment owner can withdraw | `enrollment` with `withdrawn_at`; enrollment/payment records and forum discussions/posts remain, while course progress and contributions are removed |
 | `POST /assignments/{id}/submissions/` (enrolled learner) | `file` multipart upload (100 MB maximum; PDF, Office, text, JPEG, PNG, or ZIP) | `submission`: `id`, `upload_url`, `user_id`, `module_id`, `xp_value`, `score`, `created_at`, `updated_at`, `assignment_id` |
 | `GET /assignments/{id}/submissions/` | None; learners see their own, staff see all for that assignment | `results[]` with the submission fields above |
 | `GET /assignment-submissions/{id}/download/` | Submission owner or course staff | `download_url` (signed URL) and `expires_in` |
@@ -801,7 +803,7 @@ For `PATCH`/`DELETE` resource routes, the detail route table above lists the sup
 
 #### Content update fields
 
-`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `title`, `objectives`, `duration_minutes`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `title`, `questions`, `total_score`, and `pass_mark` (integer percentage, 0–100; `null` resets to the default 50). The corresponding fields can be set independently; an empty object is rejected. Assignment responses default `pass_mark` to 50%.
+`PATCH /modules/{id}/` accepts `title`, `description`, `position`. `PATCH /lessons/{id}/` accepts `title`, `position`, `type`, `notes`, `content_url`, `xp_value`. `PATCH /quizzes/{id}/` accepts `title`, `objectives`, `duration_minutes`, `xp_value`. `PATCH /questions/{id}/` accepts `question`, `question_no`. `PATCH /assignments/{id}/` accepts `title`, `questions`, `total_score`, `pass_mark` (integer percentage, 0–100; `null` resets to the default 50), `module_id`, and nullable `lesson_id`. A linked lesson must belong to the selected module; moving an assignment to another module clears the lesson link unless a replacement is supplied. The corresponding fields can be set independently; an empty object is rejected. Assignment responses default `pass_mark` to 50%.
 
 #### Community update fields
 
@@ -821,7 +823,7 @@ The endpoint limits are intentional: course list 50; modules 100; lessons 200; q
 | `GET /modules/{id}/`, module list | `id`, `title`, `description`, `position`, `course_id`, `created_at`, `updated_at`; detail wrapper is `module` |
 | `GET /lessons/{id}/`, lesson list | `id`, `title`, `position`, `type`, `notes`, `module_id`, `content_url`, `xp_value`, `comments_enabled`; detail wrapper is `lesson` |
 | `GET /quizzes/{id}/`, quiz list | `id`, `title`, `objectives`, `lesson_id`, `xp_value`, `duration_minutes`, `created_at`, `updated_at`; detail wrapper is `quiz` |
-| `GET /assignments/{id}/`, assignment list | `id`, `title`, `questions`, `module_id`, `total_score`; detail wrapper is `assignment` |
+| `GET /assignments/{id}/`, assignment list | `id`, `title`, `questions`, `module_id`, nullable `lesson_id`, `total_score`, `pass_mark`; detail wrapper is `assignment` |
 | `GET /courses/{id}/forum/` | `forum`: `id`, `course_id`, `created_at`, `updated_at`; returns `null` if no forum exists |
 | `GET /forums/{id}/discussions/`, discussion detail | `id`, `title`, `forum_id`, `profile_image`, `created_at`, `updated_at`, `created_by`; list wrapper is `results`, detail wrapper is `discussion` |
 | `GET /discussions/{id}/posts/` | `results[]`: `id`, `discussion_id`, `user_id`, `body`, `parent_id`, `created_at` |

@@ -1,6 +1,6 @@
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from uuid import uuid4
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -14,6 +14,7 @@ from .supabase_client import SupabaseConfigurationError, get_supabase_client
 from .views import (
     ApiProblem,
     TUTOR_COURSE_FIELDS,
+    _course_submission_storage_paths,
     _course_rating_summaries,
     _completion_timing,
     _validate_certificate_pricing,
@@ -1555,6 +1556,52 @@ class LmsApiTests(TestCase):
             'id,title,position,type,notes,module_id,content_url,xp_value,comments_enabled',
         )
 
+    @patch('lms_api.workflow_views._all_rows')
+    @patch('lms_api.workflow_views._authorize_course_read')
+    @patch('lms_api.workflow_views._client')
+    def test_course_modules_includes_lessons_in_one_batched_response(
+        self,
+        get_client,
+        authorize_course_read,
+        all_rows,
+    ):
+        course_id, first_module_id, second_module_id = (
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+        )
+        modules = [
+            {'id': first_module_id, 'title': 'First module', 'position': 1},
+            {'id': second_module_id, 'title': 'Second module', 'position': 2},
+        ]
+        first_lesson = {
+            'id': str(uuid4()),
+            'module_id': first_module_id,
+            'title': 'First lesson',
+            'position': 1,
+        }
+        second_lesson = {
+            'id': str(uuid4()),
+            'module_id': second_module_id,
+            'title': 'Second lesson',
+            'position': 1,
+        }
+        client = MagicMock()
+        get_client.return_value = client
+        all_rows.side_effect = [modules, [first_lesson, second_lesson]]
+
+        response = self.client.get(f'/api/courses/{course_id}/modules/')
+
+        self.assertEqual(response.status_code, 200)
+        results = response.json()['results']
+        self.assertEqual(results[0]['lessons'], [first_lesson])
+        self.assertEqual(results[1]['lessons'], [second_lesson])
+        self.assertEqual(all_rows.call_count, 2)
+        client.table.return_value.select.return_value.in_.assert_called_once_with(
+            'module_id',
+            [first_module_id, second_module_id],
+        )
+
     @patch('lms_api.workflow_views._insert')
     @patch('lms_api.workflow_views._require_course_staff')
     @patch('lms_api.workflow_views._authenticated_user')
@@ -1729,6 +1776,7 @@ class LmsApiTests(TestCase):
             'title': 'Read-only assignment',
             'questions': 'Submit a response.',
             'module_id': module_id,
+            'lesson_id': None,
             'total_score': 10,
             'pass_mark': 50,
         }]
@@ -1746,7 +1794,7 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.json(), {'results': assignments})
         client.table.assert_called_once_with('assignment')
         client.table.return_value.select.assert_called_once_with(
-            'id,title,questions,module_id,total_score,pass_mark',
+            'id,title,questions,module_id,lesson_id,total_score,pass_mark',
         )
         client.table.return_value.select.return_value.eq.assert_called_once_with(
             'module_id',
@@ -1786,6 +1834,86 @@ class LmsApiTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(insert.call_args.args[2]['pass_mark'], 50)
 
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._client')
+    def test_module_assignment_can_be_linked_to_a_lesson(
+        self,
+        get_client,
+        course_for_module,
+        authenticated_user,
+        require_course_staff,
+        get_one,
+        insert,
+    ):
+        module_id, course_id, lesson_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        course_for_module.return_value = course_id
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        get_one.return_value = {'id': lesson_id, 'module_id': module_id}
+        insert.return_value = {'id': str(uuid4()), 'lesson_id': lesson_id}
+
+        response = self.client.post(
+            f'/api/modules/{module_id}/assignments/',
+            data={
+                'title': 'Lesson assessment',
+                'questions': 'Complete this task.',
+                'lesson_id': lesson_id,
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(insert.call_args.args[2]['lesson_id'], lesson_id)
+
+    @patch('lms_api.workflow_views._insert')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._client')
+    def test_module_assignment_rejects_lesson_from_another_module(
+        self,
+        get_client,
+        course_for_module,
+        authenticated_user,
+        require_course_staff,
+        get_one,
+        insert,
+    ):
+        module_id, course_id, lesson_id = str(uuid4()), str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        course_for_module.return_value = course_id
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        get_one.return_value = {'id': lesson_id, 'module_id': str(uuid4())}
+
+        response = self.client.post(
+            f'/api/modules/{module_id}/assignments/',
+            data={
+                'title': 'Lesson assessment',
+                'questions': 'Complete this task.',
+                'lesson_id': lesson_id,
+            },
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('lesson_id must reference a lesson', response.json()['error'])
+        insert.assert_not_called()
+
     @patch('lms_api.workflow_views._update')
     @patch('lms_api.workflow_views._require_course_staff')
     @patch('lms_api.workflow_views._authenticated_user')
@@ -1818,6 +1946,49 @@ class LmsApiTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(update.call_args.args[3], {'pass_mark': 75})
+
+    @patch('lms_api.workflow_views._update')
+    @patch('lms_api.workflow_views._get_one')
+    @patch('lms_api.workflow_views._course_for_module')
+    @patch('lms_api.workflow_views._require_course_staff')
+    @patch('lms_api.workflow_views._authenticated_user')
+    @patch('lms_api.workflow_views._course_for_assignment')
+    @patch('lms_api.workflow_views._client')
+    def test_assignment_module_and_lesson_can_be_updated(
+        self,
+        get_client,
+        course_for_assignment,
+        authenticated_user,
+        require_course_staff,
+        course_for_module,
+        get_one,
+        update,
+    ):
+        assignment_id, course_id = str(uuid4()), str(uuid4())
+        module_id, lesson_id = str(uuid4()), str(uuid4())
+        client = MagicMock()
+        get_client.return_value = client
+        course_for_assignment.return_value = (course_id, module_id)
+        course_for_module.return_value = course_id
+        authenticated_user.return_value = (
+            client,
+            {'id': str(uuid4()), 'role': 'Tutor'},
+        )
+        get_one.return_value = {'id': lesson_id, 'module_id': module_id}
+        update.return_value = {'id': assignment_id, 'lesson_id': lesson_id}
+
+        response = self.client.patch(
+            f'/api/assignments/{assignment_id}/',
+            data={'module_id': module_id, 'lesson_id': lesson_id},
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            update.call_args.args[3],
+            {'module_id': module_id, 'lesson_id': lesson_id},
+        )
 
     @patch('lms_api.workflow_views._require_course_staff')
     @patch('lms_api.workflow_views._authenticated_user')
@@ -3258,6 +3429,123 @@ class LmsApiTests(TestCase):
             'create_lms_enrollment',
             {'p_course_id': course_id},
         )
+
+    @patch('lms_api.views._authenticated_user')
+    def test_enrolled_learner_withdraws_after_submission_file_cleanup(
+        self,
+        authenticated_user,
+    ):
+        user_id = str(uuid4())
+        enrollment_id = str(uuid4())
+        withdrawn = {
+            'id': enrollment_id,
+            'withdrawn_at': timezone.now().isoformat(),
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value.data = withdrawn
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+        paths = [f'{user_id}/assignment/{uuid4().hex}.pdf']
+
+        with (
+            patch(
+                'lms_api.views._course_submission_storage_paths',
+                return_value=paths,
+            ) as get_storage_paths,
+            patch('lms_api.views._remove_course_submission_files') as remove_files,
+        ):
+            response = self.client.post(
+                f'/api/enrollments/{enrollment_id}/withdraw/',
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer test-token',
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'enrollment': withdrawn})
+        get_storage_paths.assert_called_once_with(client, user_id, enrollment_id)
+        remove_files.assert_called_once_with(client, paths)
+        client.rpc.assert_called_once_with(
+            'withdraw_lms_enrollment',
+            {'p_enrollment_id': enrollment_id},
+        )
+
+    @patch('lms_api.views._authenticated_user')
+    def test_withdrawal_does_not_call_rpc_when_submission_cleanup_fails(
+        self,
+        authenticated_user,
+    ):
+        user_id = str(uuid4())
+        enrollment_id = str(uuid4())
+        client = MagicMock()
+        authenticated_user.return_value = (client, {'id': user_id, 'role': 'Student'})
+        cleanup_error = 'Assignment submissions could not be removed.'
+
+        with (
+            patch(
+                'lms_api.views._course_submission_storage_paths',
+                return_value=[f'{user_id}/assignment/{uuid4().hex}.pdf'],
+            ),
+            patch(
+                'lms_api.views._remove_course_submission_files',
+                side_effect=ApiProblem(502, cleanup_error),
+            ),
+        ):
+            response = self.client.post(
+                f'/api/enrollments/{enrollment_id}/withdraw/',
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer test-token',
+            )
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json(), {'error': cleanup_error})
+        client.rpc.assert_not_called()
+
+    def test_course_submission_storage_paths_only_returns_owned_storage_keys(self):
+        user_id = str(uuid4())
+        course_id = str(uuid4())
+        module_id = str(uuid4())
+        enrollment_id = str(uuid4())
+        enrollment_query, newer_query, module_query, submission_query = [
+            MagicMock() for _ in range(4)
+        ]
+        for query in (enrollment_query, newer_query, module_query, submission_query):
+            query.select.return_value = query
+            query.eq.return_value = query
+            query.maybe_single.return_value = query
+            query.gt.return_value = query
+            query.limit.return_value = query
+            query.in_.return_value = query
+        enrollment_query.execute.return_value = SimpleNamespace(data={
+            'course_id': course_id,
+            'attempt_number': 1,
+            'withdrawn_at': None,
+        })
+        newer_query.execute.return_value = SimpleNamespace(data=[])
+        module_query.execute.return_value = SimpleNamespace(data=[{'id': module_id}])
+        own_path = f'{user_id}/{uuid4()}/{uuid4().hex}.pdf'
+        submission_query.execute.return_value = SimpleNamespace(data=[
+            {'upload_url': own_path},
+            {'upload_url': f'{uuid4()}/assignment/file.pdf'},
+            {'upload_url': 'https://storage.example/file.pdf'},
+            {'upload_url': f'{user_id}/../other-user/file.pdf'},
+        ])
+        client = MagicMock()
+        client.table.side_effect = [
+            enrollment_query,
+            newer_query,
+            module_query,
+            submission_query,
+        ]
+
+        self.assertEqual(
+            _course_submission_storage_paths(client, user_id, enrollment_id),
+            [own_path],
+        )
+        client.table.assert_has_calls([
+            call('enrollment'),
+            call('enrollment'),
+            call('module'),
+            call('assignment_upload'),
+        ])
 
     @patch('lms_api.views._authenticated_user')
     def test_student_enrollment_list_derives_deadline_status_and_task_checks(

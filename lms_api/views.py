@@ -1327,7 +1327,7 @@ def enrollments(request):
 
         enrollment_fields = (
             'id,user_id,course_id,created_at,updated_at,completed_at,attempt_number,'
-            'starts_at,timeframe_days,weekly_plan_snapshot,expires_at'
+            'starts_at,timeframe_days,weekly_plan_snapshot,expires_at,withdrawn_at'
         )
         rows = []
         if role != 'tutor' or course_ids:
@@ -1455,7 +1455,9 @@ def enrollments(request):
                     row['weekly_plan_snapshot'] or [],
                     row['course_id'],
                 )
-            if row.get('completed_at'):
+            if row.get('withdrawn_at'):
+                status = 'Withdrawn'
+            elif row.get('completed_at'):
                 status = 'Completed'
             elif now >= expires_at:
                 status = 'Expired'
@@ -1520,6 +1522,90 @@ def enrollments(request):
         raise ApiProblem(502, 'The enrollment service did not return the new enrollment.')
     enrollment = response.data[0] if isinstance(response.data, list) else response.data
     return JsonResponse({'enrollment': enrollment}, status=201)
+
+
+def _course_submission_storage_paths(client, user_id: str, enrollment_id: str) -> list[str]:
+    enrollment = (
+        client.table('enrollment')
+        .select('course_id,attempt_number,withdrawn_at')
+        .eq('id', enrollment_id)
+        .eq('user_id', user_id)
+        .maybe_single()
+        .execute()
+    )
+    if not enrollment or not enrollment.data:
+        return []
+    if enrollment.data.get('withdrawn_at') is not None:
+        return []
+
+    newer_attempts = (
+        client.table('enrollment')
+        .select('id')
+        .eq('user_id', user_id)
+        .eq('course_id', enrollment.data['course_id'])
+        .gt('attempt_number', enrollment.data['attempt_number'])
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if newer_attempts:
+        return []
+
+    modules = (
+        client.table('module')
+        .select('id')
+        .eq('course_id', enrollment.data['course_id'])
+        .execute()
+        .data
+        or []
+    )
+    module_ids = [module['id'] for module in modules]
+    if not module_ids:
+        return []
+
+    submissions = (
+        client.table('assignment_upload')
+        .select('upload_url')
+        .eq('user_id', user_id)
+        .in_('module_id', module_ids)
+        .execute()
+        .data
+        or []
+    )
+    user_prefix = f'{user_id}/'
+    return list(dict.fromkeys(
+        submission['upload_url']
+        for submission in submissions
+        if isinstance(submission.get('upload_url'), str)
+        and submission['upload_url'].startswith(user_prefix)
+        and '..' not in submission['upload_url'].split('/')
+    ))
+
+
+def _remove_course_submission_files(client, paths: list[str]):
+    if paths:
+        client.storage.from_('Assignment_Submissions').remove(paths)
+
+
+@api_errors
+@api_methods('POST')
+def withdraw_enrollment(request: HttpRequest, enrollment_id: str):
+    client, profile = _authenticated_user(request)
+    enrollment_id = _uuid(enrollment_id, 'enrollment_id')
+    storage_paths = _course_submission_storage_paths(
+        client,
+        profile['id'],
+        enrollment_id,
+    )
+    _remove_course_submission_files(client, storage_paths)
+    response = client.rpc(
+        'withdraw_lms_enrollment',
+        {'p_enrollment_id': enrollment_id},
+    ).execute()
+    if not isinstance(response.data, dict):
+        raise ApiProblem(502, 'The enrollment service did not return the withdrawn enrollment.')
+    return JsonResponse({'enrollment': response.data})
 
 
 def _released_weekly_plan(plan: list[dict], starts_at: datetime, now: datetime) -> list[dict]:

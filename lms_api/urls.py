@@ -47,6 +47,11 @@ urlpatterns = [
     path('courses/<str:course_id>/instructor/', views.course_instructor, name='api-course-instructor'),
     path('courses/<str:course_id>/thumbnail/', workflow_views.course_thumbnail, name='api-course-thumbnail'),
     path('enrollments/', views.enrollments, name='api-enrollments'),
+    path(
+        'enrollments/<str:enrollment_id>/withdraw/',
+        views.withdraw_enrollment,
+        name='api-enrollment-withdraw',
+    ),
     path('payments/makypay/', payment_views.makypay_payment, name='api-makypay-payment'),
     path('payments/history/', payment_views.payment_history, name='api-payment-history'),
     path('payments/<str:reference>/status/', payment_views.payment_status, name='api-payment-status'),
